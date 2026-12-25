@@ -1,11 +1,13 @@
+import asyncio
 import html
 import os
+import re
 import time
 from os import execl as osexecl
 from sys import executable
 
 from pyrogram import Client, filters
-from pyrogram.errors import MessageNotModified
+from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -13,13 +15,25 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_HANDLE, BOT_NAME, BOT_URL, LOGGER, app, data, log, owner, sudo_users
+from .. import (
+    BOT_HANDLE,
+    BOT_NAME,
+    BOT_URL,
+    LOGGER,
+    app,
+    data,
+    everyone,
+    log,
+    owner,
+    sudo_users,
+)
 from ..utils.database.access_db import db
-from ..utils.helper import check_chat, delete_downloads
+from ..utils.helper import delete_downloads
 
-# Pending admin input state: {user_id: {"action": str, "expires": float, "panel_msg": Message}}
+# Pending admin input state keyed by (chat_id, user_id) so /panel works in BOTH DMs and Groups
 _panel_input_state = {}
-_INPUT_TIMEOUT = 90
+_INPUT_TIMEOUT = 120
+_PAGE_SIZE = 6
 
 
 def _is_owner(user_id: int) -> bool:
@@ -32,8 +46,19 @@ async def _is_admin(message_or_cb) -> bool:
     uid = message_or_cb.from_user.id
     if uid in owner or uid in sudo_users:
         return True
-    db_sudo = (await db.get_sudo() or "").split()
+    db_sudo = [x for x in (await db.get_sudo() or "").replace(",", " ").split() if x.strip()]
     return str(uid) in db_sudo
+
+
+def _parse_id_list(raw: str) -> list:
+    if not raw:
+        return []
+    seen = []
+    for tok in str(raw).replace(",", " ").split():
+        tok = tok.strip()
+        if tok and tok not in seen:
+            seen.append(tok)
+    return seen
 
 
 def _update_watermark_ass(wm_text: str):
@@ -67,18 +92,26 @@ Dialogue: 0,0:17:20.00,0:18:30.00,Default,,0,0,0,,{{\\pos(966,96)}}{safe_text}
         f.write(content)
 
 
+# ==============================================================================
+# Panel Renderers
+# ==============================================================================
+
 async def _render_main_panel():
     db_log = await db.get_log_channel()
     effective_log = db_log if db_log is not None else log
     channels = await db.get_channels_list()
     auto_fwd = await db.get_auto_forward()
     public_mode = await db.get_public_mode()
+    db_sudo = _parse_id_list(await db.get_sudo())
+    db_auth = _parse_id_list(await db.get_chat())
     total_users = await db.total_users_count()
 
     text = (
         f"<b>🎛 {BOT_NAME} — Admin Control Panel</b>\n\n"
         f"<b>• Log Channel:</b> <code>{effective_log if effective_log else 'Not Set (Optional)'}</code>\n"
         f"<b>• Dump Channels:</b> <code>{len(channels)}</code> (Auto-Post: {'✅ ON' if auto_fwd else '❌ OFF'})\n"
+        f"<b>• Admins (DB / Env):</b> <code>{len(db_sudo)}</code> / <code>{len(sudo_users)}</code> (+ {len(owner)} Owner)\n"
+        f"<b>• Auth Chats (DB / Env):</b> <code>{len(db_auth)}</code> / <code>{len(everyone)}</code>\n"
         f"<b>• Access Mode:</b> <code>{'🌐 Public' if public_mode else '🔒 Authorized Only'}</code>\n"
         f"<b>• Active Queue:</b> <code>{len(data)}</code> | <b>Users:</b> <code>{total_users}</code>\n\n"
         f"<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>"
@@ -86,11 +119,18 @@ async def _render_main_panel():
     buttons = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📢 Channels & Log", callback_data="panel:channels"),
-                InlineKeyboardButton("👥 Auth & Sudo", callback_data="panel:access"),
+                InlineKeyboardButton("📢 Channels & Log", callback_data="panel:channels:0"),
+                InlineKeyboardButton("🛡 Admins Manager", callback_data="panel:admins:0"),
             ],
             [
+                InlineKeyboardButton("💬 Auth Chats", callback_data="panel:auths:0"),
                 InlineKeyboardButton("🏷 Branding & WM", callback_data="panel:branding"),
+            ],
+            [
+                InlineKeyboardButton(
+                    f"🌐 Public: {'✅ ON' if public_mode else '❌ OFF'}",
+                    callback_data="panel:toggle_public",
+                ),
                 InlineKeyboardButton("🛠 Bot Controls", callback_data="panel:ops"),
             ],
             [
@@ -102,14 +142,18 @@ async def _render_main_panel():
     return text, buttons
 
 
-async def _render_channels_panel():
+async def _render_channels_panel(page: int = 0):
     db_log = await db.get_log_channel()
     effective_log = db_log if db_log is not None else log
     channels = await db.get_channels_list()
     auto_fwd = await db.get_auto_forward()
 
+    total_pages = max(1, (len(channels) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    chunk = channels[page * _PAGE_SIZE : (page + 1) * _PAGE_SIZE]
+
     ch_lines = []
-    for idx, ch in enumerate(channels, start=1):
+    for idx, ch in enumerate(chunk, start=page * _PAGE_SIZE + 1):
         title = html.escape(str(ch.get("title") or ch.get("id")))
         ch_lines.append(f"  {idx}. <b>{title}</b> (<code>{ch.get('id')}</code>)")
     ch_block = "\n".join(ch_lines) if ch_lines else "  <i>No dump channels added yet.</i>"
@@ -117,69 +161,180 @@ async def _render_channels_panel():
     text = (
         f"<b>📢 {BOT_NAME} — Channels &amp; Log Manager</b>\n\n"
         f"<b>• Log Channel (Optional):</b> <code>{effective_log if effective_log else 'Disabled'}</code>\n"
-        f"<b>• Auto-Post Encodes to Channels:</b> {'✅ ON' if auto_fwd else '❌ OFF'}\n\n"
-        f"<b>📡 Configured Dump Channels ({len(channels)}):</b>\n{ch_block}\n\n"
-        f"<i>Tip: Make sure the bot is an Admin in each channel with Post permission.</i>"
+        f"<b>• Auto-Post Encodes:</b> {'✅ ON' if auto_fwd else '❌ OFF'}\n\n"
+        f"<b>📡 Dump Channels ({len(channels)}) — Page {page + 1}/{total_pages}:</b>\n{ch_block}\n\n"
+        f"<i>Click any channel button below to remove it, or add unlimited channels.</i>"
     )
+
     rows = [
         [
             InlineKeyboardButton("➕ Add Channel", callback_data="panel:add_ch"),
-            InlineKeyboardButton("➖ Remove Channel", callback_data="panel:rm_ch"),
+            InlineKeyboardButton("➖ Remove by ID", callback_data="panel:rm_ch"),
         ],
         [
             InlineKeyboardButton("📝 Set Log Channel", callback_data="panel:set_log"),
-            InlineKeyboardButton("🗑 Clear Log Channel", callback_data="panel:clr_log"),
+            InlineKeyboardButton("🗑 Clear Log", callback_data="panel:clr_log"),
         ],
         [
             InlineKeyboardButton(
                 f"📤 Auto-Post: {'✅ ON' if auto_fwd else '❌ OFF'}",
-                callback_data="panel:toggle_fwd",
+                callback_data=f"panel:toggle_fwd:{page}",
             )
         ],
+    ]
+
+    # One-click delete buttons for channels on current page (2 per row)
+    del_row = []
+    for ch in chunk:
+        cid = ch.get("id")
+        label = str(ch.get("title") or cid)[:18]
+        del_row.append(InlineKeyboardButton(f"🗑 {label}", callback_data=f"panel:del_ch:{cid}:{page}"))
+        if len(del_row) == 2:
+            rows.append(del_row)
+            del_row = []
+    if del_row:
+        rows.append(del_row)
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"panel:channels:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"panel:channels:{page + 1}"))
+        rows.append(nav)
+
+    rows.append(
         [
             InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
             InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
-        ],
-    ]
+        ]
+    )
     return text, InlineKeyboardMarkup(rows)
 
 
-async def _render_access_panel():
-    public_mode = await db.get_public_mode()
-    db_auth = [x for x in (await db.get_chat() or "").split() if x.strip()]
-    db_sudo = [x for x in (await db.get_sudo() or "").split() if x.strip()]
+async def _render_admins_panel(page: int = 0):
+    db_sudo = _parse_id_list(await db.get_sudo())
+    total_pages = max(1, (len(db_sudo) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    chunk = db_sudo[page * _PAGE_SIZE : (page + 1) * _PAGE_SIZE]
+
+    admin_lines = [
+        f"  {idx}. <code>{uid}</code>"
+        for idx, uid in enumerate(chunk, start=page * _PAGE_SIZE + 1)
+    ]
+    admin_block = "\n".join(admin_lines) if admin_lines else "  <i>No DB admins added yet.</i>"
 
     text = (
-        f"<b>👥 {BOT_NAME} — Access &amp; Sudo Manager</b>\n\n"
-        f"<b>• Public Mode:</b> {'🌐 ON (Anyone can use bot)' if public_mode else '🔒 OFF (Authorized only)'}\n"
-        f"<b>• Owners (Env):</b> <code>{', '.join(map(str, owner)) or 'None'}</code>\n"
-        f"<b>• Sudo Users (DB):</b> <code>{', '.join(db_sudo) or 'None'}</code>\n"
-        f"<b>• Auth Chats (DB):</b> <code>{', '.join(db_auth) or 'None'}</code>\n\n"
-        f"<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>"
+        f"<b>🛡 {BOT_NAME} — Admins Manager</b>\n\n"
+        f"<b>• Owners (Protected):</b> <code>{', '.join(map(str, owner)) or 'None'}</code>\n"
+        f"<b>• Env Sudo Admins:</b> <code>{', '.join(map(str, sudo_users)) or 'None'}</code>\n\n"
+        f"<b>👑 DB Admins ({len(db_sudo)}) — Page {page + 1}/{total_pages}:</b>\n{admin_block}\n\n"
+        f"<i>Add unlimited admins (single/multiple IDs, @username, or forward a message). Click any ID button to delete.</i>"
     )
-    buttons = InlineKeyboardMarkup(
+
+    rows = [
         [
-            [
-                InlineKeyboardButton(
-                    f"🌐 Public Mode: {'✅ ON' if public_mode else '❌ OFF'}",
-                    callback_data="panel:toggle_public",
-                )
-            ],
-            [
-                InlineKeyboardButton("➕ Add Auth Chat", callback_data="panel:add_auth"),
-                InlineKeyboardButton("➖ Remove Auth", callback_data="panel:rm_auth"),
-            ],
-            [
-                InlineKeyboardButton("🛡 Add Sudo", callback_data="panel:add_sudo"),
-                InlineKeyboardButton("🗑 Remove Sudo", callback_data="panel:rm_sudo"),
-            ],
-            [
-                InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
-                InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
-            ],
+            InlineKeyboardButton("➕ Add Admin(s)", callback_data="panel:add_sudo"),
+            InlineKeyboardButton("➖ Remove by ID", callback_data="panel:rm_sudo"),
+        ],
+    ]
+
+    # One-click delete buttons for DB admins on current page (2 per row)
+    del_row = []
+    for uid in chunk:
+        del_row.append(InlineKeyboardButton(f"🗑 {uid}", callback_data=f"panel:del_sudo:{uid}:{page}"))
+        if len(del_row) == 2:
+            rows.append(del_row)
+            del_row = []
+    if del_row:
+        rows.append(del_row)
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"panel:admins:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"panel:admins:{page + 1}"))
+        rows.append(nav)
+
+    if db_sudo:
+        rows.append([InlineKeyboardButton("🔥 Clear All DB Admins", callback_data="panel:clear_all_sudo")])
+
+    rows.append(
+        [
+            InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
+            InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
         ]
     )
-    return text, buttons
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _render_auths_panel(page: int = 0):
+    public_mode = await db.get_public_mode()
+    db_auth = _parse_id_list(await db.get_chat())
+    total_pages = max(1, (len(db_auth) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    chunk = db_auth[page * _PAGE_SIZE : (page + 1) * _PAGE_SIZE]
+
+    auth_lines = [
+        f"  {idx}. <code>{cid}</code>"
+        for idx, cid in enumerate(chunk, start=page * _PAGE_SIZE + 1)
+    ]
+    auth_block = "\n".join(auth_lines) if auth_lines else "  <i>No DB authorized chats/users yet.</i>"
+
+    text = (
+        f"<b>💬 {BOT_NAME} — Authorized Chats &amp; Users</b>\n\n"
+        f"<b>• Public Mode:</b> {'🌐 ON (Everyone allowed)' if public_mode else '🔒 OFF (Authorized only)'}\n"
+        f"<b>• Env Auth Chats:</b> <code>{', '.join(map(str, everyone)) or 'None'}</code>\n\n"
+        f"<b>✅ DB Auth Chats/Users ({len(db_auth)}) — Page {page + 1}/{total_pages}:</b>\n{auth_block}\n\n"
+        f"<i>Add unlimited chats/users (single/multiple IDs, @username, or forward a message). Click any ID button to delete.</i>"
+    )
+
+    rows = [
+        [
+            InlineKeyboardButton("➕ Add Auth Chat(s)", callback_data="panel:add_auth"),
+            InlineKeyboardButton("➖ Remove by ID", callback_data="panel:rm_auth"),
+        ],
+        [
+            InlineKeyboardButton("📌 Authorize This Chat", callback_data="panel:auth_this_chat"),
+            InlineKeyboardButton(
+                f"🌐 Public: {'✅ ON' if public_mode else '❌ OFF'}",
+                callback_data=f"panel:toggle_public_auth:{page}",
+            ),
+        ],
+    ]
+
+    # One-click delete buttons for DB auth chats on current page (2 per row)
+    del_row = []
+    for cid in chunk:
+        del_row.append(InlineKeyboardButton(f"🗑 {cid}", callback_data=f"panel:del_auth:{cid}:{page}"))
+        if len(del_row) == 2:
+            rows.append(del_row)
+            del_row = []
+    if del_row:
+        rows.append(del_row)
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"panel:auths:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"panel:auths:{page + 1}"))
+        rows.append(nav)
+
+    if db_auth:
+        rows.append([InlineKeyboardButton("🔥 Clear All DB Auth Chats", callback_data="panel:clear_all_auth")])
+
+    rows.append(
+        [
+            InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
+            InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
+        ]
+    )
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def _render_branding_panel():
@@ -210,20 +365,25 @@ async def _render_branding_panel():
 
 
 async def _render_ops_panel():
+    total_users = await db.total_users_count()
     text = (
         f"<b>🛠 {BOT_NAME} — Bot Operations</b>\n\n"
         f"<b>• Active / Queued Tasks:</b> <code>{len(data)}</code>\n"
+        f"<b>• Registered Users:</b> <code>{total_users}</code>\n"
         f"<b>• Engine:</b> <code>cbgram + cbcrypto</code>\n\n"
         f"Choose an administrative action below:"
     )
     buttons = InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("📣 Broadcast", callback_data="panel:broadcast"),
+                InlineKeyboardButton("📜 Send Logs", callback_data="panel:logs"),
+            ],
+            [
                 InlineKeyboardButton("🧹 Clean Temp Files", callback_data="panel:clean"),
                 InlineKeyboardButton("🗑 Purge Queue", callback_data="panel:purge_q"),
             ],
             [
-                InlineKeyboardButton("📜 Send Logs", callback_data="panel:logs"),
                 InlineKeyboardButton("🔄 Restart Bot", callback_data="panel:restart"),
             ],
             [
@@ -235,10 +395,18 @@ async def _render_ops_panel():
     return text, buttons
 
 
+# ==============================================================================
+# Command & Callback Handlers
+# ==============================================================================
+
 @app.on_message(filters.command("panel"))
 async def panel_command(client, message: Message):
     if not await _is_admin(message):
-        await message.reply_text("<b>🔒 Admin Only:</b> Only Owner or Sudo users can open <code>/panel</code>.")
+        uid = message.from_user.id if message.from_user else "Unknown"
+        await message.reply_text(
+            f"<b>🔒 Admin Only:</b> Only Owner or Admins can open <code>/panel</code>.\n"
+            f"<b>• Your ID:</b> <code>{uid}</code>"
+        )
         return
     text, buttons = await _render_main_panel()
     await message.reply_text(text, disable_web_page_preview=True, reply_markup=buttons)
@@ -250,23 +418,36 @@ async def panel_callbacks(client, cb: CallbackQuery):
         await cb.answer("🔒 Admin only!", show_alert=True)
         return
 
-    action = cb.data.split(":", 1)[1]
+    parts = cb.data.split(":")
+    action = parts[1] if len(parts) > 1 else "main"
     uid = cb.from_user.id
+    cid_key = (cb.message.chat.id, uid)
 
     try:
-        if action == "main":
-            _panel_input_state.pop(uid, None)
+        if action == "noop":
+            await cb.answer()
+
+        elif action == "main":
+            _panel_input_state.pop(cid_key, None)
             text, buttons = await _render_main_panel()
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
             await cb.answer()
 
         elif action == "channels":
-            text, buttons = await _render_channels_panel()
+            page = int(parts[2]) if len(parts) > 2 else 0
+            text, buttons = await _render_channels_panel(page)
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
             await cb.answer()
 
-        elif action == "access":
-            text, buttons = await _render_access_panel()
+        elif action == "admins":
+            page = int(parts[2]) if len(parts) > 2 else 0
+            text, buttons = await _render_admins_panel(page)
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+            await cb.answer()
+
+        elif action in ("auths", "access"):
+            page = int(parts[2]) if len(parts) > 2 else 0
+            text, buttons = await _render_auths_panel(page)
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
             await cb.answer()
 
@@ -281,26 +462,85 @@ async def panel_callbacks(client, cb: CallbackQuery):
             await cb.answer()
 
         elif action == "toggle_fwd":
+            page = int(parts[2]) if len(parts) > 2 else 0
             cur = await db.get_auto_forward()
             await db.set_auto_forward(not cur)
             await cb.answer(f"Auto-Post {'Enabled' if not cur else 'Disabled'}!")
-            text, buttons = await _render_channels_panel()
+            text, buttons = await _render_channels_panel(page)
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "clr_log":
             await db.set_log_channel(None)
             await cb.answer("🗑 Log channel cleared (optional)!", show_alert=True)
-            text, buttons = await _render_channels_panel()
+            text, buttons = await _render_channels_panel(0)
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "del_ch":
+            target_ch = int(parts[2])
+            page = int(parts[3]) if len(parts) > 3 else 0
+            removed = await db.remove_channel(target_ch)
+            await cb.answer("🗑 Channel removed!" if removed else "Already removed.")
+            text, buttons = await _render_channels_panel(page)
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "del_sudo":
+            target_uid = parts[2]
+            page = int(parts[3]) if len(parts) > 3 else 0
+            if int(target_uid) in owner:
+                await cb.answer("👑 Owners cannot be removed!", show_alert=True)
+                return
+            lst = [x for x in _parse_id_list(await db.get_sudo()) if x != target_uid]
+            await db.set_sudo(" ".join(lst))
+            await cb.answer(f"🗑 Removed Admin {target_uid}!")
+            text, buttons = await _render_admins_panel(page)
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "clear_all_sudo":
+            await db.set_sudo("")
+            await cb.answer("🔥 Cleared all DB Admins! (Owners remain active)", show_alert=True)
+            text, buttons = await _render_admins_panel(0)
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "del_auth":
+            target_cid = parts[2]
+            page = int(parts[3]) if len(parts) > 3 else 0
+            lst = [x for x in _parse_id_list(await db.get_chat()) if x != target_cid]
+            await db.set_chat(" ".join(lst))
+            await cb.answer(f"🗑 Removed Auth Chat {target_cid}!")
+            text, buttons = await _render_auths_panel(page)
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "clear_all_auth":
+            await db.set_chat("")
+            await cb.answer("🔥 Cleared all DB Auth Chats!", show_alert=True)
+            text, buttons = await _render_auths_panel(0)
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "auth_this_chat":
+            this_cid = str(cb.message.chat.id)
+            lst = _parse_id_list(await db.get_chat())
+            if this_cid not in lst:
+                lst.append(this_cid)
+                await db.set_chat(" ".join(lst))
+                await cb.answer(f"✅ Authorized this chat ({this_cid})!", show_alert=True)
+            else:
+                await cb.answer("ℹ️ This chat is already authorized.")
+            text, buttons = await _render_auths_panel(0)
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "toggle_public":
-            if not _is_owner(uid):
-                await cb.answer("👑 Owner only!", show_alert=True)
-                return
             cur = await db.get_public_mode()
             await db.set_public_mode(not cur)
             await cb.answer(f"Public Mode {'Enabled' if not cur else 'Disabled'}!")
-            text, buttons = await _render_access_panel()
+            text, buttons = await _render_main_panel()
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "toggle_public_auth":
+            page = int(parts[2]) if len(parts) > 2 else 0
+            cur = await db.get_public_mode()
+            await db.set_public_mode(not cur)
+            await cb.answer(f"Public Mode {'Enabled' if not cur else 'Disabled'}!")
+            text, buttons = await _render_auths_panel(page)
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "reset_brand":
@@ -352,29 +592,58 @@ async def panel_callbacks(client, cb: CallbackQuery):
             "rm_sudo",
             "edit_meta",
             "edit_wm",
+            "broadcast",
         ):
-            if action in ("add_auth", "rm_auth", "add_sudo", "rm_sudo") and not _is_owner(uid):
-                await cb.answer("👑 Owner only!", show_alert=True)
-                return
-
             prompts = {
-                "add_ch": "<b>➕ Add Dump Channel</b>\n\nSend the Channel ID (e.g. <code>-1001234567890</code>), <code>@username</code>, or <b>forward a message</b> from that channel.",
-                "rm_ch": "<b>➖ Remove Dump Channel</b>\n\nSend the Channel ID (e.g. <code>-1001234567890</code>) to remove.",
-                "set_log": "<b>📝 Set Log Channel</b>\n\nSend the Channel ID (e.g. <code>-1001234567890</code>), <code>@username</code>, or <b>forward a message</b> from the channel.",
-                "add_auth": "<b>➕ Add Authorized Chat/User</b>\n\nSend the User/Group ID to authorize.",
-                "rm_auth": "<b>➖ Remove Authorized Chat/User</b>\n\nSend the User/Group ID to remove.",
-                "add_sudo": "<b>🛡 Add Sudo User</b>\n\nSend the Telegram User ID to grant Sudo.",
-                "rm_sudo": "<b>🗑 Remove Sudo User</b>\n\nSend the Telegram User ID to revoke Sudo.",
-                "edit_meta": "<b>✏️ Edit Metadata Title</b>\n\nSend the new metadata title text (e.g. <code>ALONEKINGSTAR (@ALONEKINGSTARBACKAGAIN)</code>).",
-                "edit_wm": "<b>💧 Edit Watermark Text</b>\n\nSend the new watermark text (e.g. <code>Encoded By @ALONEKINGSTARBACKAGAIN</code>).",
+                "add_ch": (
+                    "<b>➕ Add Dump Channel(s)</b>\n\n"
+                    "Send one or more Channel IDs (e.g. <code>-1001234567890</code>), <code>@username</code>, "
+                    "or <b>forward a message</b> from the channel."
+                ),
+                "rm_ch": "<b>➖ Remove Dump Channel(s)</b>\n\nSend one or more Channel IDs (e.g. <code>-1001234567890</code>) to remove.",
+                "set_log": (
+                    "<b>📝 Set Log Channel</b>\n\n"
+                    "Send the Channel ID (e.g. <code>-1001234567890</code>), <code>@username</code>, "
+                    "or <b>forward a message</b> from the channel."
+                ),
+                "add_auth": (
+                    "<b>➕ Add Authorized Chat(s) / User(s)</b>\n\n"
+                    "Send one or multiple User/Group IDs separated by spaces or new lines, "
+                    "a <code>@username</code>, or <b>forward a message</b> from the user/chat."
+                ),
+                "rm_auth": (
+                    "<b>➖ Remove Authorized Chat(s) / User(s)</b>\n\n"
+                    "Send one or multiple IDs separated by spaces or new lines to remove."
+                ),
+                "add_sudo": (
+                    "<b>🛡 Add Admin(s)</b>\n\n"
+                    "Send one or multiple Telegram User IDs separated by spaces or new lines, "
+                    "a <code>@username</code>, or <b>forward a message</b> from the user."
+                ),
+                "rm_sudo": (
+                    "<b>🗑 Remove Admin(s)</b>\n\n"
+                    "Send one or multiple Telegram User IDs separated by spaces or new lines to revoke Admin access."
+                ),
+                "edit_meta": (
+                    "<b>✏️ Edit Metadata Title</b>\n\n"
+                    "Send the new metadata title text (e.g. <code>ALONEKINGSTAR (@ALONEKINGSTARBACKAGAIN)</code>)."
+                ),
+                "edit_wm": (
+                    "<b>💧 Edit Watermark Text</b>\n\n"
+                    "Send the new watermark text (e.g. <code>Encoded By @ALONEKINGSTARBACKAGAIN</code>)."
+                ),
+                "broadcast": (
+                    "<b>📣 Broadcast Message</b>\n\n"
+                    "Send the message (text or media) you want to broadcast to all registered bot users."
+                ),
             }
-            _panel_input_state[uid] = {
+            _panel_input_state[cid_key] = {
                 "action": action,
                 "expires": time.time() + _INPUT_TIMEOUT,
                 "panel_msg": cb.message,
             }
             await cb.message.edit_text(
-                prompts[action] + "\n\n<i>Send your reply within 90 seconds, or click Cancel below.</i>",
+                prompts[action] + f"\n\n<i>Send your reply within {_INPUT_TIMEOUT} seconds, or click Cancel below.</i>",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("❌ Cancel", callback_data="panel:cancel_input")]]
                 ),
@@ -382,7 +651,7 @@ async def panel_callbacks(client, cb: CallbackQuery):
             await cb.answer()
 
         elif action == "cancel_input":
-            _panel_input_state.pop(uid, None)
+            _panel_input_state.pop(cid_key, None)
             await cb.answer("Cancelled.")
             text, buttons = await _render_main_panel()
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
@@ -397,108 +666,183 @@ async def panel_callbacks(client, cb: CallbackQuery):
             pass
 
 
-async def _resolve_chat_id_and_title(client: Client, message: Message):
-    # Forwarded channel message
+async def _resolve_targets(client: Client, message: Message) -> list:
+    """Resolve one or multiple (id, title) targets from forwarded message, @usernames, or IDs."""
+    results = []
     if getattr(message, "forward_from_chat", None):
         chat = message.forward_from_chat
-        return int(chat.id), (chat.title or str(chat.id))
+        return [(int(chat.id), chat.title or str(chat.id))]
+    if getattr(message, "forward_from", None):
+        user = message.forward_from
+        name = " ".join(filter(None, [user.first_name, user.last_name])) or str(user.id)
+        return [(int(user.id), name)]
+
     raw = (message.text or "").strip()
     if not raw:
-        return None, None
-    if raw.startswith("@") or "t.me/" in raw:
-        handle = raw.split("t.me/")[-1].strip("/")
-        if not handle.startswith("@"):
-            handle = "@" + handle
-        chat = await client.get_chat(handle)
-        return int(chat.id), (chat.title or handle)
-    cid = int(raw.split()[0])
-    try:
-        chat = await client.get_chat(cid)
-        return int(chat.id), (chat.title or chat.first_name or str(cid))
-    except Exception:
-        return cid, str(cid)
+        return []
+
+    tokens = [t.strip() for t in re.split(r"[\s,]+", raw) if t.strip()]
+    for tok in tokens:
+        if tok.startswith("@") or "t.me/" in tok:
+            handle = tok.split("t.me/")[-1].strip("/")
+            if not handle.startswith("@"):
+                handle = "@" + handle
+            try:
+                chat = await client.get_chat(handle)
+                title = chat.title or getattr(chat, "first_name", None) or handle
+                results.append((int(chat.id), title))
+            except Exception:
+                continue
+        else:
+            try:
+                cid = int(tok)
+            except ValueError:
+                continue
+            try:
+                chat = await client.get_chat(cid)
+                title = chat.title or getattr(chat, "first_name", None) or str(cid)
+                results.append((int(chat.id), title))
+            except Exception:
+                results.append((cid, str(cid)))
+    return results
 
 
-@app.on_message(filters.private & ~filters.command(["start", "help", "panel", "settings", "vset", "reset", "dl", "af", "ddl", "batch", "status", "stats", "queue", "thumb"]), group=2)
+@app.on_message(filters.incoming, group=2)
 async def panel_input_listener(client: Client, message: Message):
-    if not message.from_user:
+    if not message.from_user or not message.chat:
         return
-    uid = message.from_user.id
-    state = _panel_input_state.get(uid)
+    key = (message.chat.id, message.from_user.id)
+    state = _panel_input_state.get(key)
     if not state:
         return
 
     if time.time() > state["expires"]:
-        _panel_input_state.pop(uid, None)
+        _panel_input_state.pop(key, None)
         return
 
+    # Ignore if user runs another slash command (except during broadcast where text may start with anything)
     action = state["action"]
+    if action != "broadcast" and message.text and message.text.startswith("/"):
+        return
+
     panel_msg = state["panel_msg"]
-    _panel_input_state.pop(uid, None)
+    _panel_input_state.pop(key, None)
 
     try:
         if action == "add_ch":
-            cid, title = await _resolve_chat_id_and_title(client, message)
-            if cid is None:
-                await message.reply_text("<b>❌ Could not parse channel ID.</b>")
+            targets = await _resolve_targets(client, message)
+            if not targets:
+                await message.reply_text("<b>❌ Could not parse any channel ID or username.</b>")
                 return
-            added = await db.add_channel(cid, title)
-            await message.reply_text(
-                f"<b>{'✅ Channel Added!' if added else 'ℹ️ Channel already exists.'}</b>\n"
-                f"<b>• Name:</b> {html.escape(str(title))}\n"
-                f"<b>• ID:</b> <code>{cid}</code>"
-            )
-            text, buttons = await _render_channels_panel()
+            added_lines = []
+            for cid, title in targets:
+                added = await db.add_channel(cid, title)
+                status = "✅ Added" if added else "ℹ️ Exists"
+                added_lines.append(f"• {status}: <b>{html.escape(str(title))}</b> (<code>{cid}</code>)")
+            await message.reply_text("<b>📢 Dump Channels Updated</b>\n\n" + "\n".join(added_lines))
+            text, buttons = await _render_channels_panel(0)
             await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "rm_ch":
-            cid, _ = await _resolve_chat_id_and_title(client, message)
-            if cid is None:
-                await message.reply_text("<b>❌ Invalid Channel ID.</b>")
+            targets = await _resolve_targets(client, message)
+            if not targets:
+                await message.reply_text("<b>❌ Invalid Channel ID(s).</b>")
                 return
-            removed = await db.remove_channel(cid)
-            await message.reply_text(
-                f"<b>{'🗑 Channel Removed!' if removed else 'ℹ️ Channel was not in list.'}</b> (<code>{cid}</code>)"
-            )
-            text, buttons = await _render_channels_panel()
+            removed_lines = []
+            for cid, _ in targets:
+                removed = await db.remove_channel(cid)
+                removed_lines.append(f"• {'🗑 Removed' if removed else 'ℹ️ Not found'}: <code>{cid}</code>")
+            await message.reply_text("<b>📢 Dump Channels Updated</b>\n\n" + "\n".join(removed_lines))
+            text, buttons = await _render_channels_panel(0)
             await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "set_log":
-            cid, title = await _resolve_chat_id_and_title(client, message)
-            if cid is None:
-                await message.reply_text("<b>❌ Invalid Channel ID.</b>")
+            targets = await _resolve_targets(client, message)
+            if not targets:
+                await message.reply_text("<b>❌ Invalid Channel ID or username.</b>")
                 return
+            cid, title = targets[0]
             await db.set_log_channel(cid)
             await message.reply_text(
                 f"<b>✅ Log Channel Updated!</b>\n<b>• Name:</b> {html.escape(str(title))}\n<b>• ID:</b> <code>{cid}</code>"
             )
-            text, buttons = await _render_channels_panel()
+            text, buttons = await _render_channels_panel(0)
             await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
-        elif action in ("add_auth", "rm_auth", "add_sudo", "rm_sudo"):
-            raw = (message.text or "").strip().split()[0]
-            tid = int(raw)
-            if action == "add_auth":
-                lst = [x for x in (await db.get_chat() or "").split() if x.strip()]
+        elif action == "add_auth":
+            targets = await _resolve_targets(client, message)
+            if not targets:
+                await message.reply_text("<b>❌ Could not parse any Chat/User ID.</b>")
+                return
+            lst = _parse_id_list(await db.get_chat())
+            added = []
+            for tid, _ in targets:
                 if str(tid) not in lst:
                     lst.append(str(tid))
-                    await db.set_chat(" ".join(lst))
-                await message.reply_text(f"<b>✅ Authorized Chat/User Added:</b> <code>{tid}</code>")
-            elif action == "rm_auth":
-                lst = [x for x in (await db.get_chat() or "").split() if x.strip() and x != str(tid)]
-                await db.set_chat(" ".join(lst))
-                await message.reply_text(f"<b>🗑 Authorized Chat/User Removed:</b> <code>{tid}</code>")
-            elif action == "add_sudo":
-                lst = [x for x in (await db.get_sudo() or "").split() if x.strip()]
-                if str(tid) not in lst:
+                    added.append(str(tid))
+            await db.set_chat(" ".join(lst))
+            await message.reply_text(
+                f"<b>✅ Authorized Chats Updated!</b>\n"
+                f"<b>• Added ({len(added)}):</b> <code>{', '.join(added) or 'None (already exists)'}</code>\n"
+                f"<b>• Total DB Auth Chats:</b> <code>{len(lst)}</code>"
+            )
+            text, buttons = await _render_auths_panel(0)
+            await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "rm_auth":
+            targets = await _resolve_targets(client, message)
+            if not targets:
+                await message.reply_text("<b>❌ Could not parse any Chat/User ID.</b>")
+                return
+            rm_set = {str(tid) for tid, _ in targets}
+            lst = _parse_id_list(await db.get_chat())
+            new_lst = [x for x in lst if x not in rm_set]
+            removed = [x for x in lst if x in rm_set]
+            await db.set_chat(" ".join(new_lst))
+            await message.reply_text(
+                f"<b>🗑 Authorized Chats Updated!</b>\n"
+                f"<b>• Removed ({len(removed)}):</b> <code>{', '.join(removed) or 'None found'}</code>\n"
+                f"<b>• Remaining DB Auth Chats:</b> <code>{len(new_lst)}</code>"
+            )
+            text, buttons = await _render_auths_panel(0)
+            await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "add_sudo":
+            targets = await _resolve_targets(client, message)
+            if not targets:
+                await message.reply_text("<b>❌ Could not parse any User ID.</b>")
+                return
+            lst = _parse_id_list(await db.get_sudo())
+            added = []
+            for tid, _ in targets:
+                if str(tid) not in lst and tid not in owner:
                     lst.append(str(tid))
-                    await db.set_sudo(" ".join(lst))
-                await message.reply_text(f"<b>🛡 Sudo User Added:</b> <code>{tid}</code>")
-            elif action == "rm_sudo":
-                lst = [x for x in (await db.get_sudo() or "").split() if x.strip() and x != str(tid)]
-                await db.set_sudo(" ".join(lst))
-                await message.reply_text(f"<b>🗑 Sudo User Removed:</b> <code>{tid}</code>")
-            text, buttons = await _render_access_panel()
+                    added.append(str(tid))
+            await db.set_sudo(" ".join(lst))
+            await message.reply_text(
+                f"<b>🛡 Admins Updated!</b>\n"
+                f"<b>• Added ({len(added)}):</b> <code>{', '.join(added) or 'None (already Admin/Owner)'}</code>\n"
+                f"<b>• Total DB Admins:</b> <code>{len(lst)}</code>"
+            )
+            text, buttons = await _render_admins_panel(0)
+            await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "rm_sudo":
+            targets = await _resolve_targets(client, message)
+            if not targets:
+                await message.reply_text("<b>❌ Could not parse any User ID.</b>")
+                return
+            rm_set = {str(tid) for tid, _ in targets if tid not in owner}
+            lst = _parse_id_list(await db.get_sudo())
+            new_lst = [x for x in lst if x not in rm_set]
+            removed = [x for x in lst if x in rm_set]
+            await db.set_sudo(" ".join(new_lst))
+            await message.reply_text(
+                f"<b>🗑 Admins Updated!</b>\n"
+                f"<b>• Removed ({len(removed)}):</b> <code>{', '.join(removed) or 'None found (Owners are protected)'}</code>\n"
+                f"<b>• Remaining DB Admins:</b> <code>{len(new_lst)}</code>"
+            )
+            text, buttons = await _render_admins_panel(0)
             await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "edit_meta":
@@ -520,6 +864,36 @@ async def panel_input_listener(client: Client, message: Message):
             _update_watermark_ass(new_wm)
             await message.reply_text(f"<b>✅ Watermark Text Updated:</b> <code>{html.escape(new_wm)}</code>")
             text, buttons = await _render_branding_panel()
+            await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "broadcast":
+            status_msg = await message.reply_text("<b>📣 Broadcasting message to all users...</b>")
+            sent = 0
+            failed = 0
+            cursor = await db.get_all_users()
+            async for user_doc in cursor:
+                target_id = user_doc.get("id")
+                if not target_id:
+                    continue
+                try:
+                    await message.copy(chat_id=int(target_id))
+                    sent += 1
+                    await asyncio.sleep(0.05)
+                except FloodWait as fw:
+                    await asyncio.sleep(fw.value + 1)
+                    try:
+                        await message.copy(chat_id=int(target_id))
+                        sent += 1
+                    except Exception:
+                        failed += 1
+                except Exception:
+                    failed += 1
+            await status_msg.edit_text(
+                f"<b>📣 Broadcast Complete!</b>\n\n"
+                f"<b>• Delivered:</b> <code>{sent}</code>\n"
+                f"<b>• Failed / Blocked:</b> <code>{failed}</code>"
+            )
+            text, buttons = await _render_ops_panel()
             await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
     except Exception as e:
