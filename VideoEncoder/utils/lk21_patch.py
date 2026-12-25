@@ -1,3 +1,5 @@
+import warnings
+warnings.filterwarnings("ignore", message="pkg_resources is deprecated", category=UserWarning)
 import re
 import sys
 import types
