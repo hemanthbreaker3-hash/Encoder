@@ -24,8 +24,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies first for fast Docker layer caching
+# Pin setuptools<81 so pkg_resources (required by lk21) remains available
 COPY requirements.txt .
-RUN python3 -m pip install --upgrade pip setuptools wheel maturin && \
+RUN python3 -m pip install --upgrade pip "setuptools>=68,<81" wheel maturin packaging && \
     pip3 install --no-cache-dir -r requirements.txt
 
 COPY . .

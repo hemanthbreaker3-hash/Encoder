@@ -3,6 +3,10 @@ cbcrypto @ git+https://github.com/abhiadi23/cbcrypto@3cba582
 cbgram @ git+https://github.com/abhiadi23/cbgram@4115b9a
 uvloop
 
+# Build / Runtime Compatibility (pkg_resources for lk21)
+setuptools>=68,<81
+packaging
+
 # Required Utilities
 python-dotenv
 hachoir
