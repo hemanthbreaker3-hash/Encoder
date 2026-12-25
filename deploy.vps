@@ -425,18 +425,19 @@ run_compose -p "$COMPOSE_PROJECT_NAME" up -d --remove-orphans
 # ------------------------------------------------------------------------------
 # 5. Post-start Health & Crash-Loop Verification
 # ------------------------------------------------------------------------------
-log_info "Verifying bot startup..."
+log_info "Verifying MongoDB + Telegram startup (waiting up to 30s)..."
 HEALTH_OK=0
-for _ in 1 2 3 4 5; do
+HEALTH_BODY=""
+for _ in $(seq 1 15); do
   sleep 2
   CONTAINER_STATE="$(run_docker inspect -f '{{.State.Status}}' "$OWN_CONTAINER" 2>/dev/null || echo "unknown")"
   RESTART_COUNT="$(run_docker inspect -f '{{.RestartCount}}' "$OWN_CONTAINER" 2>/dev/null || echo "0")"
   if [[ "$CONTAINER_STATE" != "running" || "$RESTART_COUNT" != "0" ]]; then
     log_err "Container '${OWN_CONTAINER}' crashed during startup (status=${CONTAINER_STATE}, restarts=${RESTART_COUNT}). Recent logs:"
-    run_compose -p "$COMPOSE_PROJECT_NAME" logs --tail=40 bot || true
+    run_compose -p "$COMPOSE_PROJECT_NAME" logs --tail=50 bot || true
     exit 1
   fi
-  if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/', timeout=2)" >/dev/null 2>&1; then
+  if HEALTH_BODY="$(python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:${PORT}/', timeout=2).read().decode())" 2>/dev/null)"; then
     HEALTH_OK=1
     break
   fi
@@ -444,9 +445,12 @@ done
 
 echo ""
 if [[ "$HEALTH_OK" -eq 1 ]]; then
-  log_ok "⚡ ALONEKINGSTAR Video Encoder Bot deployed & health check PASSED!"
+  log_ok "⚡ ALONEKINGSTAR Video Encoder Bot deployed & LIVE!"
+  echo -e "  ${BOLD}Status:${NC}     ${HEALTH_BODY}"
 else
-  log_ok "⚡ ALONEKINGSTAR Video Encoder Bot container is running (still initializing Telegram/MongoDB)."
+  log_err "Bot did not become ready within 30s. Recent container logs:"
+  run_compose -p "$COMPOSE_PROJECT_NAME" logs --tail=50 bot || true
+  exit 1
 fi
 echo -e "  ${BOLD}Project:${NC}    ${COMPOSE_PROJECT_NAME}"
 echo -e "  ${BOLD}Container:${NC}  ${OWN_CONTAINER} (${CONTAINER_STATE})"

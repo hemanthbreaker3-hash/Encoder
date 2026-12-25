@@ -36,11 +36,24 @@ def _bar(percent: float, length: int = 10) -> str:
 
 
 @app.on_message(filters.command("start"))
-async def start_message(app, message):
+async def start_message(client, message):
     c = await check_chat(message, chat="Both")
     if not c:
+        uid = message.from_user.id if message.from_user else "Unknown"
+        cid = message.chat.id if message.chat else "Unknown"
+        await message.reply(
+            text=(
+                f"<b>🔒 {BOT_NAME} — Access Restricted</b>\n\n"
+                f"You are not authorized to use this bot yet.\n"
+                f"<b>• Your User ID:</b> <code>{uid}</code>\n"
+                f"<b>• Chat ID:</b> <code>{cid}</code>\n\n"
+                f"Ask the bot owner to authorize your ID via <code>/panel</code> or <code>/addchat {uid}</code>.\n"
+                f"<b>📢 Channel:</b> <a href='{BOT_URL}'>{BOT_HANDLE}</a>"
+            ),
+            disable_web_page_preview=True,
+        )
         return
-    await AddUserToDatabase(app, message)
+    await AddUserToDatabase(client, message)
     text = (
         f"<b>⚡ Welcome to {BOT_NAME} Encoder Bot</b>\n\n"
         f"Hello {message.from_user.mention if message.from_user else 'User'}!\n"
@@ -49,6 +62,7 @@ async def start_message(app, message):
         f"• Reply to a video with <code>/dl</code> to encode\n"
         f"• Reply to a multi-audio video with <code>/af</code> to reorder tracks\n"
         f"• Use <code>/settings</code> to customize codec, CRF, preset &amp; watermark\n"
+        f"• Use <code>/panel</code> to manage channels, log channel &amp; branding\n"
         f"• Use <code>/help</code> to view all commands\n\n"
         f"<b>👑 Powered by:</b> <a href='{BOT_URL}'>{BOT_NAME}</a> ({BOT_HANDLE})"
     )
@@ -56,11 +70,20 @@ async def start_message(app, message):
 
 
 @app.on_message(filters.command("help"))
-async def help_message(app, message):
+async def help_message(client, message):
     c = await check_chat(message, chat="Both")
     if not c:
+        uid = message.from_user.id if message.from_user else "Unknown"
+        await message.reply(
+            text=(
+                f"<b>🔒 {BOT_NAME} — Authorized Users Only</b>\n"
+                f"Your User ID: <code>{uid}</code>\n"
+                f"Ask the owner to add you via <code>/panel</code> or <code>/addchat {uid}</code>."
+            ),
+            disable_web_page_preview=True,
+        )
         return
-    await AddUserToDatabase(app, message)
+    await AddUserToDatabase(client, message)
     msg = (
         f"<b>📕 {BOT_NAME} — Commands Guide</b>\n\n"
         f"<b>🎬 Encoding &amp; Media:</b>\n"
@@ -94,12 +117,12 @@ async def help_message(app, message):
 
 
 @app.on_message(filters.command("stats"))
-async def show_status_count(_, event: Message):
+async def show_status_count(client, event: Message):
     c = await check_chat(event, chat="Both")
     if not c:
         return
-    await AddUserToDatabase(_, event)
-    text = await show_status(_)
+    await AddUserToDatabase(client, event)
+    text = await show_status(client)
     await event.reply_text(text, disable_web_page_preview=True, reply_markup=start_but)
 
 
@@ -173,21 +196,21 @@ async def delete_files(_, message):
 
 
 @app.on_message(filters.command("restart"))
-async def restart_message(app, message):
+async def restart_message(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
         return
-    await AddUserToDatabase(app, message)
+    await AddUserToDatabase(client, message)
     await message.reply_text(f"<b>🔄 Restarting {BOT_NAME} Bot...</b>")
     osexecl(executable, executable, "-m", "VideoEncoder")
 
 
 @app.on_message(filters.command("update"))
-async def update_message(app, message):
+async def update_message(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
         return
-    await AddUserToDatabase(app, message)
+    await AddUserToDatabase(client, message)
     if not (getenv("UPSTREAM_REPO") or "").strip():
         await message.reply_text(
             "<b>⚠️ UPSTREAM_REPO is not configured.</b>\n"

@@ -4,7 +4,7 @@ import json
 import time
 
 import dns.resolver
-from pyrogram import idle
+from pyrogram import filters, idle
 from pyrogram.types import BotCommand
 
 from . import (
@@ -78,6 +78,21 @@ BOT_COMMANDS = [
     BotCommand("update", "Pull updates & restart bot (Admin)"),
 ]
 
+_runtime_info = {
+    "username": None,
+    "plugins_loaded": 0,
+    "commands_registered": 0,
+    "mongodb": "connecting",
+}
+
+
+@app.on_message(filters.regex(r"^/"), group=-1)
+async def _log_incoming_command(_, message):
+    uid = message.from_user.id if message.from_user else None
+    cid = message.chat.id if message.chat else None
+    cmd = (message.text or "").split()[0] if message.text else ""
+    LOGGER.info(f"Incoming command {cmd} from user={uid} chat={cid}")
+
 
 def _load_all_plugins():
     loaded = 0
@@ -87,7 +102,9 @@ def _load_all_plugins():
             loaded += 1
         except Exception as e:
             LOGGER.exception(f"Failed to load plugin '{mod_name}': {e}")
+    _runtime_info["plugins_loaded"] = loaded
     LOGGER.info(f"Loaded {loaded}/{len(PLUGIN_MODULES)} {BOT_NAME} plugins successfully.")
+    return loaded
 
 
 async def _handle_health_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -97,8 +114,12 @@ async def _handle_health_client(reader: asyncio.StreamReader, writer: asyncio.St
             {
                 "status": "ok",
                 "bot": BOT_NAME,
+                "username": _runtime_info["username"],
                 "handle": BOT_HANDLE,
                 "url": BOT_URL,
+                "plugins_loaded": _runtime_info["plugins_loaded"],
+                "commands_registered": _runtime_info["commands_registered"],
+                "mongodb": _runtime_info["mongodb"],
                 "uptime_sec": int(time.time() - botStartTime),
                 "active_tasks": len(data),
             }
@@ -185,36 +206,45 @@ async def _notify_startup(me):
 
 async def main():
     _load_all_plugins()
-    health_server = await _start_health_server()
 
-    # Verify MongoDB connection early
+    # 1. Verify MongoDB connection BEFORE opening health server
     try:
         await db.ping()
+        _runtime_info["mongodb"] = "connected"
         LOGGER.info("Connected to MongoDB successfully.")
     except Exception as e:
         LOGGER.error(f"MongoDB connection failed: {e}")
         raise
 
+    # 2. Start cbgram Telegram client
     await app.start()
     me = await app.get_me()
-    LOGGER.info(f"{BOT_NAME} Bot Started as @{me.username} (cbgram engine)!")
+    _runtime_info["username"] = me.username
+    LOGGER.info(f"{BOT_NAME} Bot Started as @{me.username} (cbgram engine)! Owner IDs: {owner}")
 
-    # Register all commands in Telegram's bot command menu
+    # 3. Register all commands in Telegram's bot command menu
     try:
         await app.set_bot_commands(BOT_COMMANDS)
+        _runtime_info["commands_registered"] = len(BOT_COMMANDS)
         LOGGER.info(f"Registered {len(BOT_COMMANDS)} bot commands in Telegram.")
     except Exception as e:
         LOGGER.warning(f"Could not register bot commands: {e}")
 
-    # Notify all owners, sudo admins, and optional log channel
+    # 4. Notify all owners, sudo admins, and optional log channel
     await _notify_startup(me)
 
-    await idle()
-    await app.stop()
-    if health_server:
-        health_server.close()
-        await health_server.wait_closed()
+    # 5. Start health server ONLY after MongoDB + Telegram + commands are live
+    health_server = await _start_health_server()
+
+    try:
+        await idle()
+    finally:
+        await app.stop()
+        if health_server:
+            health_server.close()
+            await health_server.wait_closed()
 
 
 if __name__ == "__main__":
-    app.run(main())
+    loop = asyncio.get_event_loop()
+    loop.run_until_complete(main())
