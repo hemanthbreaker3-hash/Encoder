@@ -21,7 +21,7 @@ from .. import (
 )
 from .cmd_parser import format_quality_label
 from .database.access_db import db
-from .display_progress import TimeFormatter
+from .display_progress import TimeFormatter, _render_standalone_bar
 from .encoding import encode, extract_subs, get_last_encode_error
 import json
 from .task_tracker import get_active_task, progress_buttons, render_live_progress_card, update_task
@@ -237,14 +237,19 @@ async def handle_url(url: str, target_path: str, msg, auto_name: bool = False) -
             )
 
             now = time.time()
-            if now - last_edit >= 4.0:
+            if now - last_edit >= 2.5:
                 last_edit = now
                 text = render_live_progress_card()
-                if text:
-                    try:
+                try:
+                    if text:
                         await msg.edit_text(text, reply_markup=progress_buttons())
-                    except Exception:
-                        pass
+                    else:
+                        bar_txt = _render_standalone_bar(
+                            "DOWNLOADING (ARIA2C)", pct, done_s, total_disp, speed_str, elapsed, eta_str
+                        )
+                        await msg.edit_text(bar_txt)
+                except Exception:
+                    pass
         elif "[ERROR]" in line or "Exception:" in line or "errorCode=" in line:
             err_lines.append(line)
 

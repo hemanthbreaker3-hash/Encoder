@@ -49,7 +49,7 @@ async def progress_for_pyrogram(current, total, ud_type, message, start):
         eta=eta_str,
     )
 
-    if current == total or (now - last_t) >= 4.0:
+    if current == total or (now - last_t) >= 2.5:
         _last_update_times[msg_key] = now
         if current == total:
             _last_update_times.pop(msg_key, None)

@@ -30,6 +30,7 @@ from ..utils.display_progress import (
 from ..utils.encoding import encode as run_encode, get_duration, get_last_encode_error
 from ..utils.helper import check_chat, handle_url
 from ..utils.languages import _lookup_lang
+from ..utils.task_tracker import clear_task, progress_buttons, render_live_progress_card, start_task, update_task
 from ..utils.ui_style import bsc, btn, sc
 from ..utils.uploads.telegram import _get_target_channels, upload_to_tg
 from ..utils.user_session import get_user_client
@@ -1505,6 +1506,32 @@ async def _download_tg_item_sequential(
     fname = _sanitize_filename(_media_display_name(media_msg), f"part_{idx:02d}.mkv")
     dest = os.path.join(part_dir, fname)
     label = f"Downloading [{idx}/{total_items}] {fname[:28]}"
+    item_sz = _msg_file_size(media_msg)
+    update_task(
+        stage=f"Downloading [{idx}/{total_items}]",
+        filename=fname,
+        percent=0.0,
+        processed="0 B",
+        total=humanbytes(item_sz) if item_sz > 0 else "Unknown",
+        speed="Starting...",
+        elapsed="0s",
+        eta="Calculating...",
+    )
+    try:
+        await status.edit_text(
+            _render_standalone_bar(
+                f"DOWNLOADING [{idx}/{total_items}] • {fname[:24]}",
+                0.0,
+                "0 B",
+                humanbytes(item_sz) if item_sz > 0 else "Detecting...",
+                "Connecting...",
+                "0s",
+                "Calculating...",
+            ),
+            reply_markup=progress_buttons(),
+        )
+    except Exception:
+        pass
 
     user_client = await get_user_client()
     if user_client is not None:
@@ -1617,11 +1644,18 @@ async def _run_ffmpeg_with_merge_bar(
         if not raw_line:
             break
         line = raw_line.decode("utf-8", errors="replace").strip()
-        if line.startswith("out_time_us="):
+        if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
             try:
-                cur_us = max(0, int(line.split("=", 1)[1]))
+                val = int(line.split("=", 1)[1])
+                if val > 0:
+                    cur_us = val
             except ValueError:
                 pass
+        elif line.startswith("out_time="):
+            raw_ot = line.split("=", 1)[1].strip()
+            ot_sec = _parse_timestamp(raw_ot)
+            if ot_sec is not None and ot_sec > 0:
+                cur_us = int(ot_sec * 1_000_000)
         elif line.startswith("total_size="):
             try:
                 cur_size = max(0, int(line.split("=", 1)[1]))
@@ -1630,23 +1664,35 @@ async def _run_ffmpeg_with_merge_bar(
         elif line.startswith("progress="):
             now = time.time()
             is_end = line.endswith("end")
-            if is_end or (now - last_edit) >= 3.5:
+            if is_end or (now - last_edit) >= 2.0:
                 last_edit = now
                 elapsed = max(0.1, now - start_t)
                 cur_sec = cur_us / 1_000_000.0
+                out_bytes = cur_size or (os.path.getsize(out_path) if os.path.isfile(out_path) else 0)
                 if is_end:
                     pct = 100.0
-                elif total_dur > 0:
+                elif total_dur > 0 and cur_sec > 0:
                     pct = min(99.5, (cur_sec / total_dur) * 100.0)
-                elif total_in_bytes > 0 and cur_size > 0:
-                    pct = min(99.5, (cur_size / total_in_bytes) * 100.0)
+                elif total_in_bytes > 0 and out_bytes > 0:
+                    pct = min(99.5, (out_bytes / total_in_bytes) * 100.0)
                 else:
                     pct = 0.0
 
-                out_bytes = cur_size or (os.path.getsize(out_path) if os.path.isfile(out_path) else 0)
                 spd_bps = out_bytes / elapsed if out_bytes > 0 else 0.0
                 rem_bytes = max(0, total_in_bytes - out_bytes)
                 eta_s = (rem_bytes / spd_bps) if spd_bps > 0 else 0.0
+                spd_txt = f"{humanbytes(spd_bps)}/s"
+                eta_txt = TimeFormatter(eta_s) if not is_end else "0s"
+
+                update_task(
+                    stage=stage_title,
+                    percent=pct,
+                    processed=humanbytes(out_bytes),
+                    total=humanbytes(total_in_bytes),
+                    speed=spd_txt,
+                    elapsed=TimeFormatter(elapsed),
+                    eta=eta_txt,
+                )
 
                 try:
                     await status.edit_text(
@@ -1655,10 +1701,11 @@ async def _run_ffmpeg_with_merge_bar(
                             pct,
                             humanbytes(out_bytes),
                             humanbytes(total_in_bytes),
-                            f"{humanbytes(spd_bps)}/s",
+                            spd_txt,
                             TimeFormatter(elapsed),
-                            TimeFormatter(eta_s) if not is_end else "0s",
-                        )
+                            eta_txt,
+                        ),
+                        reply_markup=progress_buttons(),
                     )
                 except Exception:
                     pass
@@ -1673,6 +1720,274 @@ async def _run_ffmpeg_with_merge_bar(
         )
 
 
+
+async def _run_mkvmerge_with_bar(
+    cmd: list,
+    out_path: str,
+    total_in_bytes: int,
+    status: Message,
+    stage_title: str,
+) -> tuple[bool, str]:
+    """Run mkvmerge losslessly while streaming live Progress: XX% into our 12-block progress bar."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    start_t = time.time()
+    last_edit = 0.0
+    out_lines = []
+
+    update_task(
+        stage=stage_title,
+        percent=0.0,
+        processed="0 B",
+        total=humanbytes(total_in_bytes),
+        speed="MKVToolNix",
+        elapsed="0s",
+        eta="Calculating...",
+    )
+    try:
+        await status.edit_text(
+            _render_standalone_bar(
+                stage_title,
+                0.0,
+                "0 B",
+                humanbytes(total_in_bytes),
+                "MKVToolNix",
+                "0s",
+                "Calculating...",
+            ),
+            reply_markup=progress_buttons(),
+        )
+    except Exception:
+        pass
+
+    buf = b""
+    while True:
+        chunk = await proc.stdout.read(256)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\r" in buf or b"\n" in buf:
+            idx_r = buf.find(b"\r")
+            idx_n = buf.find(b"\n")
+            idxs = [x for x in (idx_r, idx_n) if x != -1]
+            cut = min(idxs)
+            raw_line = buf[:cut]
+            buf = buf[cut + 1 :]
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            m = re.search(r"Progress:\s*(\d+(?:\.\d+)?)%", line)
+            if m:
+                pct = min(100.0, float(m.group(1)))
+                now = time.time()
+                if pct >= 100.0 or (now - last_edit) >= 2.0:
+                    last_edit = now
+                    elapsed = max(0.1, now - start_t)
+                    out_bytes = os.path.getsize(out_path) if os.path.isfile(out_path) else int((pct / 100.0) * total_in_bytes)
+                    spd_bps = out_bytes / elapsed if out_bytes > 0 else 0.0
+                    rem_bytes = max(0, total_in_bytes - out_bytes)
+                    eta_s = (rem_bytes / spd_bps) if (spd_bps > 0 and pct < 100.0) else 0.0
+                    spd_txt = f"{humanbytes(spd_bps)}/s"
+                    eta_txt = TimeFormatter(eta_s) if pct < 100.0 else "0s"
+                    update_task(
+                        stage=stage_title,
+                        percent=pct,
+                        processed=humanbytes(out_bytes),
+                        total=humanbytes(total_in_bytes),
+                        speed=spd_txt,
+                        elapsed=TimeFormatter(elapsed),
+                        eta=eta_txt,
+                    )
+                    try:
+                        await status.edit_text(
+                            _render_standalone_bar(
+                                stage_title,
+                                pct,
+                                humanbytes(out_bytes),
+                                humanbytes(total_in_bytes),
+                                spd_txt,
+                                TimeFormatter(elapsed),
+                                eta_txt,
+                            ),
+                            reply_markup=progress_buttons(),
+                        )
+                    except Exception:
+                        pass
+            else:
+                out_lines.append(line)
+
+    await proc.wait()
+    # mkvmerge returns 0 (OK) or 1 (OK with minor warnings); 2 = error
+    ok = proc.returncode in (0, 1) and os.path.isfile(out_path) and os.path.getsize(out_path) > 0
+    return ok, "\n".join(out_lines[-12:])
+
+
+async def _lossless_concat_videos(
+    video_files: list[str],
+    concat_out: str,
+    workdir: str,
+    status: Message,
+    meta_tag: str | None = None,
+) -> str:
+    """
+    Bulletproof 3-tier 100% LOSSLESS video concatenation (zero re-encoding) that preserves
+    ALL video, audio, and subtitle tracks:
+      Tier 1: mkvmerge (MKVToolNix) — natively appends multi-track MKV/MP4 keeping all video, audio, subs & attachments.
+      Tier 2: FFmpeg concat demuxer with explicit -map 0:v -map 0:a? -map 0:s? (skips broken data/attachment streams) + genpts/igndts.
+      Tier 3: Stream-aligned lossless remux into uniform MKV parts (keeping all common V/A/S tracks) -> mkvmerge / FFmpeg concat.
+    """
+    total_dur = sum(get_duration(p) or 0 for p in video_files)
+    total_in_bytes = sum(os.path.getsize(p) for p in video_files if os.path.isfile(p))
+    stage_title = f"MERGING ({len(video_files)} VIDEOS)"
+    want_mp4 = concat_out.lower().endswith(".mp4")
+    mkv_target = os.path.join(workdir, "merged_mkvmerge.mkv") if want_mp4 else concat_out
+    last_err = ""
+
+    # ── TIER 1: mkvmerge (Best lossless multi-track appender) ──
+    mkvmerge_bin = shutil.which("mkvmerge")
+    if mkvmerge_bin:
+        cmd_mkv = [mkvmerge_bin, "-o", mkv_target]
+        if meta_tag:
+            cmd_mkv += ["--title", meta_tag]
+        cmd_mkv.append(video_files[0])
+        for vf in video_files[1:]:
+            cmd_mkv += ["+", vf]
+
+        ok, mkv_err = await _run_mkvmerge_with_bar(cmd_mkv, mkv_target, total_in_bytes, status, stage_title)
+        if ok:
+            if want_mp4:
+                cmd_remux = [
+                    "ffmpeg", "-hide_banner", "-y",
+                    "-i", mkv_target,
+                    "-map", "0:v", "-map", "0:a?", "-map", "0:s?",
+                    "-c", "copy", "-movflags", "+faststart",
+                    concat_out,
+                ]
+                try:
+                    await _run_ffmpeg_with_merge_bar(cmd_remux, concat_out, total_dur, total_in_bytes, status, "REMUXING TO MP4")
+                    return concat_out
+                except Exception:
+                    # Fallback: keep lossless .mkv output if MP4 container rejects MKV subtitle codecs (ASS/PGS)
+                    mkv_final = os.path.splitext(concat_out)[0] + ".mkv"
+                    shutil.move(mkv_target, mkv_final)
+                    return mkv_final
+            return mkv_target
+        last_err = f"mkvmerge: {mkv_err[-240:]}"
+        LOGGER.warning(f"Tier 1 mkvmerge failed, trying Tier 2 FFmpeg lossless concat: {last_err}")
+        if os.path.isfile(mkv_target):
+            try:
+                os.remove(mkv_target)
+            except OSError:
+                pass
+
+    # ── TIER 2: FFmpeg concat demuxer keeping ALL video, audio & subtitle streams (skipping broken data/attachments) ──
+    list_txt = os.path.join(workdir, "concat_list.txt")
+    with open(list_txt, "w", encoding="utf-8") as lf:
+        for vp in video_files:
+            escaped = os.path.abspath(vp).replace("'", "'\\''")
+            lf.write(f"file '{escaped}'\n")
+
+    ff_target = os.path.splitext(concat_out)[0] + ".mkv" if want_mp4 else concat_out
+    cmd_concat = [
+        "ffmpeg", "-hide_banner", "-y",
+        "-f", "concat", "-safe", "0",
+        "-fflags", "+genpts+igndts",
+        "-i", list_txt,
+        "-map", "0:v",
+        "-map", "0:a?",
+        "-map", "0:s?",
+        "-c", "copy",
+        "-max_interleave_delta", "0",
+        "-avoid_negative_ts", "make_zero",
+        "-ignore_unknown",
+    ]
+    if meta_tag:
+        cmd_concat += [
+            "-metadata", f"title={meta_tag}",
+            "-metadata:s:v", f"title={meta_tag}",
+            "-metadata:s:a", f"title={meta_tag}",
+            "-metadata:s:s", f"title={meta_tag}",
+        ]
+    cmd_concat.append(ff_target)
+    try:
+        await _run_ffmpeg_with_merge_bar(cmd_concat, ff_target, total_dur, total_in_bytes, status, stage_title)
+        return ff_target
+    except Exception as e2:
+        last_err = str(e2)
+        LOGGER.warning(f"Tier 2 FFmpeg concat failed, trying Tier 3 stream-aligned lossless concat: {last_err}")
+        if os.path.isfile(ff_target):
+            try:
+                os.remove(ff_target)
+            except OSError:
+                pass
+
+    # ── TIER 3: Stream-aligned lossless remux (normalize container/track counts) -> mkvmerge / FFmpeg concat ──
+    probes = [await _probe_media(vp) for vp in video_files]
+    v_counts = [sum(1 for st in (pr.get("streams") or []) if st.get("codec_type") == "video" and not (st.get("disposition") or {}).get("attached_pic")) for pr in probes]
+    a_counts = [sum(1 for st in (pr.get("streams") or []) if st.get("codec_type") == "audio") for pr in probes]
+    s_counts = [sum(1 for st in (pr.get("streams") or []) if st.get("codec_type") == "subtitle") for pr in probes]
+    min_v = max(1, min(v_counts)) if v_counts else 1
+    min_a = min(a_counts) if a_counts else 0
+    min_s = min(s_counts) if s_counts else 0
+
+    norm_dir = os.path.join(workdir, "norm_parts")
+    os.makedirs(norm_dir, exist_ok=True)
+    norm_files = []
+    for i, vp in enumerate(video_files, 1):
+        np = os.path.join(norm_dir, f"norm_{i:03d}.mkv")
+        cmd_n = ["ffmpeg", "-hide_banner", "-y", "-fflags", "+genpts+igndts", "-i", vp]
+        for vi in range(min_v):
+            cmd_n += ["-map", f"0:v:{vi}"]
+        for ai in range(min_a):
+            cmd_n += ["-map", f"0:a:{ai}?"]
+        for si in range(min_s):
+            cmd_n += ["-map", f"0:s:{si}?"]
+        cmd_n += ["-c", "copy", "-avoid_negative_ts", "make_zero", np]
+        await _run_ffmpeg_with_merge_bar(
+            cmd_n,
+            np,
+            get_duration(vp) or 0,
+            os.path.getsize(vp) if os.path.isfile(vp) else 0,
+            status,
+            f"ALIGNING TRACKS [{i}/{len(video_files)}]",
+        )
+        norm_files.append(np)
+
+    if mkvmerge_bin:
+        cmd_mkv3 = [mkvmerge_bin, "-o", ff_target]
+        if meta_tag:
+            cmd_mkv3 += ["--title", meta_tag]
+        cmd_mkv3.append(norm_files[0])
+        for nf in norm_files[1:]:
+            cmd_mkv3 += ["+", nf]
+        ok3, err3 = await _run_mkvmerge_with_bar(cmd_mkv3, ff_target, total_in_bytes, status, stage_title)
+        if ok3:
+            return ff_target
+        last_err = f"mkvmerge-aligned: {err3[-240:]}"
+
+    list_txt3 = os.path.join(workdir, "concat_list_norm.txt")
+    with open(list_txt3, "w", encoding="utf-8") as lf:
+        for np in norm_files:
+            escaped = os.path.abspath(np).replace("'", "'\\''")
+            lf.write(f"file '{escaped}'\n")
+    cmd_concat3 = [
+        "ffmpeg", "-hide_banner", "-y",
+        "-f", "concat", "-safe", "0",
+        "-fflags", "+genpts+igndts",
+        "-i", list_txt3,
+        "-map", "0",
+        "-c", "copy",
+        "-max_interleave_delta", "0",
+        "-avoid_negative_ts", "make_zero",
+        ff_target,
+    ]
+    await _run_ffmpeg_with_merge_bar(cmd_concat3, ff_target, total_dur, total_in_bytes, status, stage_title)
+    return ff_target
+
+
 async def _execute_video_merge(client: Client, status: Message, msess: dict):
     uid = msess["uid"]
     items = msess["items"]
@@ -1685,6 +2000,14 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
     workdir = os.path.join(download_dir, f"merge_{uid}_{int(time.time())}")
     out_dir = os.path.join(encode_dir, f"merge_{uid}_{int(time.time())}")
     extra_encoded_path = None
+    start_task(
+        user_id=uid,
+        chat_id=origin_msg.chat.id if origin_msg and origin_msg.chat else 0,
+        filename=out_name,
+        stage=f"Downloading [1/{len(items)}]",
+        mode=post_mode or "merge",
+        quality=f"Merge ({len(items)} items)",
+    )
     try:
         os.makedirs(workdir, exist_ok=True)
         os.makedirs(out_dir, exist_ok=True)
@@ -1698,12 +2021,28 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
             part_dir = os.path.join(workdir, f"p{idx:03d}")
             os.makedirs(part_dir, exist_ok=True)
             if it["kind"] == "url":
+                update_task(
+                    stage=f"Downloading Link [{idx}/{len(items)}]",
+                    filename=it["name"],
+                    percent=0.0,
+                    processed="0 B",
+                    total="Detecting...",
+                    speed="Connecting...",
+                    elapsed="0s",
+                    eta="Calculating...",
+                )
                 try:
                     await status.edit_text(
-                        f"╭── {bsc(f'🔗 DOWNLOADING LINK [{idx}/{len(items)}]')}\n"
-                        f"│ ▸ {sc('Source')}: <code>{html.escape(it['name'][:60])}</code>\n"
-                        f"│ ▸ {sc('Engine')}: <code>aria2c (Sequential)</code>\n"
-                        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                        _render_standalone_bar(
+                            f"DOWNLOADING LINK [{idx}/{len(items)}] • {it['name'][:22]}",
+                            0.0,
+                            "0 B",
+                            "Detecting...",
+                            "ARIA2C 16x",
+                            "0s",
+                            "Calculating...",
+                        ),
+                        reply_markup=progress_buttons(),
                     )
                 except Exception:
                     pass
@@ -1740,37 +2079,14 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
         merged_video_path = video_files[0]
 
         if len(video_files) >= 2:
-            list_txt = os.path.join(workdir, "concat_list.txt")
-            with open(list_txt, "w", encoding="utf-8") as lf:
-                for p in video_files:
-                    escaped = os.path.abspath(p).replace("'", "'\\''")
-                    lf.write(f"file '{escaped}'\n")
-
-            total_dur = sum(get_duration(p) or 0 for p in video_files)
-            total_in_bytes = sum(os.path.getsize(p) for p in video_files if os.path.isfile(p))
             concat_out = os.path.join(workdir, "concat_base.mkv") if has_extra_tracks else os.path.join(out_dir, out_name)
-
-            cmd_concat = [
-                "ffmpeg", "-hide_banner", "-y",
-                "-f", "concat", "-safe", "0",
-                "-i", list_txt,
-                "-map", "0",
-                "-c", "copy",
-                "-fflags", "+genpts",
-            ]
-            if not has_extra_tracks and meta_tag:
-                cmd_concat += [
-                    "-metadata", f"title={meta_tag}",
-                    "-metadata:s:v", f"title={meta_tag}",
-                    "-metadata:s:a", f"title={meta_tag}",
-                    "-metadata:s:s", f"title={meta_tag}",
-                ]
-            cmd_concat.append(concat_out)
-
-            await _run_ffmpeg_with_merge_bar(
-                cmd_concat, concat_out, total_dur, total_in_bytes, status, f"MERGING ({len(video_files)} VIDEOS)"
+            merged_video_path = await _lossless_concat_videos(
+                video_files=video_files,
+                concat_out=concat_out,
+                workdir=workdir,
+                status=status,
+                meta_tag=None if has_extra_tracks else meta_tag,
             )
-            merged_video_path = concat_out
 
         final_path = merged_video_path
 
@@ -1782,7 +2098,7 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
 
             mux_out = os.path.join(out_dir, out_name)
             cmd_mux = ["ffmpeg", "-hide_banner", "-y", "-i", merged_video_path]
-            map_args = ["-map", "0"]
+            map_args = ["-map", "0:v", "-map", "0:a?", "-map", "0:s?"]
             meta_args = []
 
             inp_idx = 1
@@ -1800,7 +2116,7 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
                 existing_s += 1
                 inp_idx += 1
 
-            cmd_mux += map_args + ["-c", "copy"] + meta_args
+            cmd_mux += map_args + ["-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown"] + meta_args
             if meta_tag:
                 cmd_mux += [
                     "-metadata", f"title={meta_tag}",
@@ -1832,12 +2148,29 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
             for q_idx, q_res in enumerate(qualities, 1):
                 q_lbl = format_quality_label(q_res, post_mode, codec_ov)
                 pass_info = f"Pass {q_idx}/{len(qualities)} • {q_lbl}" if multi_q else q_lbl
+                f_sz = os.path.getsize(final_path) if os.path.isfile(final_path) else 0
+                update_task(
+                    stage=f"Post-Merge {post_mode.title()}",
+                    filename=out_name,
+                    quality=pass_info,
+                    percent=0.0,
+                    processed="0 B",
+                    total=humanbytes(f_sz),
+                    speed="Starting FFmpeg...",
+                    eta="Calculating...",
+                )
                 try:
                     await status.edit_text(
-                        f"╭── {bsc(f'⚙️ POST-MERGE {post_mode.upper()}')}\n"
-                        f"│ ▸ {sc('File')}: <code>{html.escape(os.path.basename(final_path)[:60])}</code>\n"
-                        f"│ ▸ {sc('Target')}: <code>{html.escape(pass_info)}</code>\n"
-                        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                        _render_standalone_bar(
+                            f"POST-MERGE {post_mode.upper()} ({pass_info})",
+                            0.0,
+                            "0 B",
+                            humanbytes(f_sz),
+                            "Starting FFmpeg...",
+                            "0s",
+                            "Calculating...",
+                        ),
+                        reply_markup=progress_buttons(),
                     )
                 except Exception:
                     pass
@@ -1869,6 +2202,7 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
         LOGGER.error(f"Merge error: {e}")
         await status.edit_text(f"❌ {bsc('MERGE FAILED')}: <code>{html.escape(str(e)[:400])}</code>")
     finally:
+        clear_task()
         _cleanup_dir(workdir)
         _cleanup_dir(out_dir)
         if extra_encoded_path and os.path.isfile(extra_encoded_path):

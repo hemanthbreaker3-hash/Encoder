@@ -11,7 +11,8 @@ from pyrogram.errors import BadRequest, InputUserDeactivated, PeerIdInvalid, Use
 
 from ... import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, log
 from ..database.access_db import db
-from ..display_progress import TimeFormatter, humanbytes, progress_for_pyrogram
+from ..display_progress import TimeFormatter, _render_standalone_bar, humanbytes, progress_for_pyrogram
+from ..task_tracker import update_task
 from ..encoding import get_codec, get_duration, get_thumbnail, get_width_height
 from ..languages import extract_audio_languages
 from ..ui_style import bsc, sc
@@ -63,13 +64,19 @@ async def _split_large_file_lossless(
     ext = ext or ".mkv"
     total_dur = get_duration(file_path) or 0
 
+    split_start = time.time()
     try:
+        update_task(stage=f"Splitting (>{limit_label})", percent=0.0, processed="0 B", total=humanbytes(file_size), speed="Lossless", eta="Calculating...")
         await msg.edit_text(
-            f"╭── {bsc(f'✂️ {BOT_NAME} • SPLITTING >{limit_label} LIMIT')}\n"
-            f"│ ▸ {sc('File')}: <code>{html.escape(os.path.basename(file_path)[:60])}</code>\n"
-            f"│ ▸ {sc('Total Size')}: <code>{humanbytes(file_size)}</code>  •  {sc('Parts')}: <code>{n_parts}</code>\n"
-            f"│ ▸ {sc('Limit')}: <code>{limit_label}</code>  •  {sc('Mode')}: <code>Lossless Stream Copy</code>\n"
-            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+            _render_standalone_bar(
+                f"SPLITTING >{limit_label} ({n_parts} PARTS)",
+                0.0,
+                f"Part 0/{n_parts}",
+                humanbytes(file_size),
+                "Lossless Copy",
+                "0s",
+                "Calculating...",
+            )
         )
     except Exception:
         pass
@@ -102,6 +109,23 @@ async def _split_large_file_lossless(
             await proc.communicate()
             if proc.returncode == 0 and os.path.isfile(part_path) and os.path.getsize(part_path) > 0:
                 parts.append(part_path)
+                sp_pct = min(100.0, (idx / float(n_parts)) * 100.0)
+                sp_el = time.time() - split_start
+                update_task(stage=f"Splitting ({idx}/{n_parts})", percent=sp_pct, elapsed=TimeFormatter(sp_el))
+                try:
+                    await msg.edit_text(
+                        _render_standalone_bar(
+                            f"SPLITTING >{limit_label} (PART {idx}/{n_parts})",
+                            sp_pct,
+                            f"Part {idx}/{n_parts}",
+                            humanbytes(file_size),
+                            "Lossless Copy",
+                            TimeFormatter(sp_el),
+                            "0s" if idx == n_parts else "Processing...",
+                        )
+                    )
+                except Exception:
+                    pass
             else:
                 # If FFmpeg segment split fails on any part, clean up and fall back to binary split
                 shutil.rmtree(split_dir, ignore_errors=True)
@@ -279,9 +303,18 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True):
             try:
                 for idx, part_path in enumerate(split_parts, 1):
                     try:
+                        psz = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+                        update_task(stage=f"Uploading Part {idx}/{len(split_parts)}", filename=os.path.basename(part_path), percent=0.0, processed="0 B", total=humanbytes(psz))
                         await msg.edit_text(
-                            f"📤 {bsc(f'UPLOADING PART {idx}/{len(split_parts)}')}\n"
-                            f"▸ <code>{html.escape(os.path.basename(part_path)[:65])}</code>"
+                            _render_standalone_bar(
+                                f"UPLOADING PART {idx}/{len(split_parts)}",
+                                0.0,
+                                "0 B",
+                                humanbytes(psz),
+                                "Starting...",
+                                "0s",
+                                "Calculating...",
+                            )
                         )
                     except Exception:
                         pass
@@ -321,6 +354,15 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True):
 
     as_doc = await db.get_upload_as_doc(user_id) is True
     file_size = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
+
+    try:
+        up_lbl = "UPLOADING >2GB (4GB SESSION)" if file_size >= TWO_GB_LIMIT_BYTES else "UPLOADING TO DM"
+        update_task(stage="Uploading", filename=filename, percent=0.0, processed="0 B", total=humanbytes(file_size), speed="Starting...", eta="Calculating...")
+        await msg.edit_text(
+            _render_standalone_bar(up_lbl, 0.0, "0 B", humanbytes(file_size), "Starting...", "0s", "Calculating...")
+        )
+    except Exception:
+        pass
 
     if file_size >= TWO_GB_LIMIT_BYTES:
         link = await _upload_large_via_user_session(
