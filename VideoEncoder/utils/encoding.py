@@ -8,11 +8,27 @@ import time
 
 from hachoir.metadata import extractMetadata
 from hachoir.parser import createParser
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.types import InlineKeyboardMarkup
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, download_dir, encode_dir
 from .database.access_db import db
 from .display_progress import TimeFormatter
+from .cmd_parser import KNOWN_VIDEO_EXTS, sanitize_filename
+from .task_tracker import update_task
+from .ui_style import bsc, btn, sc
+
+_FIXED_ASPECT_SCALES = {
+    "144": "scale=256:144",
+    "240": "scale=426:240",
+    "360": "scale=640:360",
+    "480": "scale=852:480",
+    "540": "scale=960:540",
+    "576": "scale=768:576",
+    "720": "scale=1280:720",
+    "1080": "scale=1920:1080",
+    "1440": "scale=2560:1440",
+    "2160": "scale=3840:2160",
+}
 
 
 def get_codec(filepath, channel="v:0"):
@@ -89,18 +105,54 @@ def _escape_ffmpeg_filter_path(p: str) -> str:
     return p.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
-async def encode(filepath, message, msg, audio_map=None):
+async def encode(
+    filepath,
+    message,
+    msg,
+    audio_map=None,
+    mode="encode",
+    res_override=None,
+    pass_info=None,
+    custom_name=None,
+    multi_quality=False,
+):
     user_id = message.from_user.id
     ex = await db.get_extensions(user_id)
     path, _extension = os.path.splitext(filepath)
     name = os.path.basename(path)
 
-    if ex == "MP4":
-        output_filepath = os.path.join(encode_dir, name + ".mp4")
-    elif ex == "AVI":
-        output_filepath = os.path.join(encode_dir, name + ".avi")
+    is_compress = (mode == "compress")
+    r_effective = res_override if res_override else await db.get_resolution(user_id)
+
+    # Default container extension from user /settings
+    default_ext = ".mp4" if ex == "MP4" else (".avi" if ex == "AVI" else ".mkv")
+
+    # Apply -n custom output name (with optional explicit extension)
+    clean_custom = sanitize_filename(custom_name) if custom_name else ""
+    if clean_custom:
+        c_stem, c_ext = os.path.splitext(clean_custom)
+        if c_ext.lower() in KNOWN_VIDEO_EXTS:
+            out_ext = c_ext.lower()
+            out_stem = c_stem or name
+        else:
+            out_ext = default_ext
+            out_stem = clean_custom
+        if multi_quality and res_override and res_override != "OG":
+            out_stem = f"{out_stem} [{res_override}p]"
+        elif multi_quality and is_compress:
+            out_stem = f"{out_stem} [Compressed]"
+        output_filepath = os.path.join(encode_dir, out_stem + out_ext)
     else:
-        output_filepath = os.path.join(encode_dir, name + ".mkv")
+        suffix = ""
+        if res_override and res_override != "OG":
+            suffix = f"_[{res_override}p_CM]" if is_compress else f"_[{res_override}p]"
+        elif is_compress:
+            suffix = "_[Compressed]"
+        out_ext = default_ext
+        output_filepath = os.path.join(encode_dir, name + suffix + out_ext)
+
+    # Effective container for subtitle muxing
+    eff_container = out_ext.lstrip(".").upper()
 
     subtitles_path = os.path.join(encode_dir, f"{msg.id}.ass")
     progress_file = os.path.join(download_dir, "process.txt")
@@ -114,10 +166,10 @@ async def encode(filepath, message, msg, audio_map=None):
     if os.path.isfile(output_filepath):
         LOGGER.warning(f'"{output_filepath}": file already exists, overwriting.')
     else:
-        LOGGER.info(f"Encoding: {filepath}")
+        LOGGER.info(f"{'Compressing' if is_compress else 'Encoding'} ({r_effective}): {filepath}")
 
-    # Video Codec & Bits
-    x265 = await db.get_hevc(user_id)
+    # Video Codec & Bits (Compress mode uses HEVC libx265 for stronger size reduction)
+    x265 = True if is_compress else await db.get_hevc(user_id)
     b_10bit = await db.get_bits(user_id)
     video_i = get_codec(filepath, channel="v:0")
     cmd_args = []
@@ -142,7 +194,10 @@ async def encode(filepath, message, msg, audio_map=None):
             "m": "medium",
             "s": "slow",
         }
-        cmd_args.extend(["-preset", preset_map.get(p, "superfast")])
+        chosen_preset = preset_map.get(p, "superfast")
+        if is_compress and chosen_preset in ("ultrafast", "superfast"):
+            chosen_preset = "fast"
+        cmd_args.extend(["-preset", chosen_preset])
 
         # Frame Rate
         fr = await db.get_frame(user_id)
@@ -179,24 +234,21 @@ async def encode(filepath, message, msg, audio_map=None):
 
         cmd_args.extend(["-map", "0:v?", "-map_chapters", "0", "-map_metadata", "0"])
 
-        # CRF
+        # CRF (Compress mode boosts CRF for smaller output size)
         crf = await db.get_crf(user_id)
         if not crf:
             crf = 26
             await db.set_crf(user_id, crf=26)
-        cmd_args.extend(["-crf", str(crf)])
+        eff_crf = min(32, max(int(crf) + 4, 28)) if is_compress else int(crf)
+        cmd_args.extend(["-crf", str(eff_crf)])
 
         # Video Filters (Resolution + Static Watermark + Hardsub + Motion Watermark)
         vf_filters = []
-        r = await db.get_resolution(user_id)
-        if r == "1080":
-            vf_filters.append("scale=1920:1080" if ap else "scale=-2:1080")
-        elif r == "720":
-            vf_filters.append("scale=1280:720" if ap else "scale=-2:720")
-        elif r == "576":
-            vf_filters.append("scale=768:576" if ap else "scale=-2:576")
-        elif r == "480":
-            vf_filters.append("scale=852:480" if ap else "scale=-2:480")
+        if r_effective and r_effective != "OG":
+            if ap and r_effective in _FIXED_ASPECT_SCALES:
+                vf_filters.append(_FIXED_ASPECT_SCALES[r_effective])
+            elif str(r_effective).isdigit():
+                vf_filters.append(f"scale=-2:{r_effective}")
 
         if await db.get_watermark(user_id):
             wm_path = "VideoEncoder/utils/extras/watermark.ass"
@@ -259,17 +311,23 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
     s = await db.get_subtitles(user_id)
     subs_i = get_codec(filepath, channel="s:0")
     if subs_i and s and not h:
-        if ex == "MP4":
-            cmd_args.extend(["-c:s", "mov_text", "-c:t", "copy", "-map", "0:t?", "-map", "0:s?"])
-        elif ex != "AVI":
+        if eff_container in ("MP4", "MOV", "M4V"):
+            cmd_args.extend(["-c:s", "mov_text", "-map", "0:s?"])
+        elif eff_container not in ("AVI", "FLV", "WEBM"):
             cmd_args.extend(["-c:s", "copy", "-c:t", "copy", "-map", "0:t?", "-map", "0:s?"])
 
-    # Audio Settings
+    # Audio Settings (Compress mode converts raw/copy audio to compact AAC 128k)
     a = await db.get_audio(user_id)
     a_i = get_codec(filepath, channel="a:0")
     if a_i:
         sr = await db.get_samplerate(user_id)
         bit = await db.get_bitrate(user_id)
+
+        if is_compress and a == "copy":
+            a = "aac"
+            bit = "128"
+        elif is_compress and bit in ("400", "320", "256", "224", "192", "source"):
+            bit = "128"
 
         if a == "dd":
             cmd_args.extend(["-c:a", "ac3"])
@@ -322,6 +380,9 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
         output_filepath,
     ]
 
+    q_display = "Source" if (not r_effective or r_effective == "OG") else f"{r_effective}p"
+    mode_label = "COMPRESSING" if is_compress else "ENCODING"
+
     stderr_log_path = os.path.join(download_dir, "ffmpeg_err.log")
     with open(stderr_log_path, "wb") as err_fp:
         proc = await asyncio.create_subprocess_exec(
@@ -329,7 +390,15 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
             stdout=asyncio.subprocess.DEVNULL,
             stderr=err_fp,
         )
-        cancelled = await handle_progress(proc, msg, message, filepath)
+        cancelled = await handle_progress(
+            proc,
+            msg,
+            message,
+            filepath,
+            mode_label=mode_label,
+            quality_label=q_display,
+            pass_info=pass_info,
+        )
         await proc.wait()
 
     if os.path.isfile(stderr_log_path):
@@ -470,7 +539,15 @@ async def media_info(saved_file_path):
     return total_seconds, bitrate
 
 
-async def handle_progress(proc, msg, message, filepath):
+async def handle_progress(
+    proc,
+    msg,
+    message,
+    filepath,
+    mode_label="ENCODING",
+    quality_label="Source",
+    pass_info=None,
+):
     compression_start = time.time()
     LOGGER.info(f"ffmpeg_process PID: {proc.pid}")
     status_path = os.path.join(download_dir, "status.json")
@@ -541,14 +618,26 @@ async def handle_progress(proc, msg, message, filepath):
         filled = max(0, min(10, math.floor(percentage / 10)))
         bar = "█" * filled + "░" * (10 - filled)
         speed_str = f"{speed_val:.2f}x" if speed_val > 0 else "—"
+        hdr_pass = f" ({pass_info})" if pass_info else ""
+
+        update_task(
+            stage="Compressing" if mode_label == "COMPRESSING" else "Encoding",
+            quality=quality_label,
+            pass_info=pass_info,
+            percent=percentage,
+            speed=speed_str,
+            processed=TimeFormatter(elapsed_media) if elapsed_media > 0 else "0s",
+            total=TimeFormatter(total_time) if total_time else "Unknown",
+            elapsed=elapsed_wall,
+            eta=eta,
+        )
 
         stats = (
-            f"<b>🎬 {BOT_NAME} — Encoding Video</b>\n\n"
-            f"[{bar}] <code>{percentage:.1f}%</code>\n"
-            f"<b>• Speed:</b> <code>{speed_str}</code>\n"
-            f"<b>• Elapsed:</b> <code>{elapsed_wall}</code>\n"
-            f"<b>• ETA:</b> <code>{eta}</code>\n\n"
-            f"<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>"
+            f"╭── {bsc(f'🎬 {BOT_NAME} • {mode_label}{hdr_pass}')}\n"
+            f"│ [{bar}] <code>{percentage:.1f}%</code>\n"
+            f"│ ▸ {sc('Quality')}: <code>{quality_label}</code>  •  {sc('Speed')}: <code>{speed_str}</code>\n"
+            f"│ ▸ {sc('Elapsed')}: <code>{elapsed_wall}</code>  •  {sc('ETA')}: <code>{eta}</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         try:
             await msg.edit(
@@ -556,8 +645,8 @@ async def handle_progress(proc, msg, message, filepath):
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [
-                            InlineKeyboardButton("🛑 Cancel", callback_data="cancel"),
-                            InlineKeyboardButton("📊 Stats", callback_data="stats"),
+                            btn("🛑 Cancel", callback_data="cancel"),
+                            btn("📊 Stats", callback_data="stats"),
                         ]
                     ]
                 ),

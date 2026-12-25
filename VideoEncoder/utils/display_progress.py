@@ -2,6 +2,7 @@ import math
 import time
 
 from .. import BOT_HANDLE, BOT_NAME, PROGRESS
+from .task_tracker import update_task
 
 _last_update_times = {}
 
@@ -23,6 +24,18 @@ async def progress_for_pyrogram(current, total, ud_type, message, start):
             eta_str = TimeFormatter(seconds=time_to_completion) if time_to_completion > 0 else "0s"
             filled = max(0, min(10, math.floor(percentage / 10)))
             progress_bar = "█" * filled + "░" * (10 - filled)
+
+            stage = "Uploading" if "upload" in (ud_type or "").lower() else "Downloading"
+            update_task(
+                stage=stage,
+                percent=percentage,
+                speed=humanbytes(speed) + "/s",
+                processed=humanbytes(current),
+                total=humanbytes(total),
+                elapsed=TimeFormatter(diff),
+                eta=eta_str,
+            )
+
             tmp = (
                 f"[{progress_bar}] <code>{percentage:.1f}%</code>"
                 + PROGRESS.format(

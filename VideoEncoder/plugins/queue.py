@@ -2,13 +2,15 @@ import html
 import os
 from urllib.parse import unquote_plus
 
-from pyrogram import Client, filters
+from pyrogram import filters
 from pyrogram.errors import MessageNotModified
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.types import InlineKeyboardMarkup
 
-from .. import app, BOT_NAME, data
+from .. import BOT_HANDLE, BOT_NAME, app, data
+from ..utils.cmd_parser import parse_command_flags
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat
+from ..utils.ui_style import bsc, btn, sc
 
 
 async def get_title(i):
@@ -23,9 +25,10 @@ async def get_title(i):
                 return msg.reply_to_message.video.file_name or "Telegram Video"
             if msg.reply_to_message.document:
                 return msg.reply_to_message.document.file_name or "Telegram Document"
-        if msg.command and len(msg.command) > 1:
-            url = msg.command[1]
-            return str(unquote_plus(os.path.basename(url))) or url
+        parsed = parse_command_flags(msg.text or msg.caption)
+        if parsed.get("url"):
+            url = parsed["url"]
+            return str(unquote_plus(os.path.basename(url.split("?")[0]))) or url
     except Exception:
         pass
     return "Encoding Task"
@@ -34,20 +37,20 @@ async def get_title(i):
 def build_queue_buttons(pos):
     size = len(data)
     if size <= 1:
-        return [[InlineKeyboardButton(text="• Only Active Task •", callback_data="queue+-1")]]
+        return [[btn("• Only Active Task •", callback_data="queue+-1")]]
     if pos <= 0:
-        return [[InlineKeyboardButton(text="Next ➡️", callback_data="queue+1")]]
+        return [[btn("Next ➡️", callback_data="queue+1")]]
     if pos + 1 < size:
         return [
             [
-                InlineKeyboardButton(text="⬅️ Previous", callback_data=f"queue+{pos - 1}"),
-                InlineKeyboardButton(text="Next ➡️", callback_data=f"queue+{pos + 1}"),
+                btn("⬅️ Previous", callback_data=f"queue+{pos - 1}"),
+                btn("Next ➡️", callback_data=f"queue+{pos + 1}"),
             ]
         ]
-    return [[InlineKeyboardButton(text="⬅️ Previous", callback_data=f"queue+{pos - 1}")]]
+    return [[btn("⬅️ Previous", callback_data=f"queue+{pos - 1}")]]
 
 
-async def queue_answer(app, callback_query):
+async def queue_answer(client, callback_query):
     pos = int(callback_query.data.split("+")[1])
     if pos == -1:
         await callback_query.answer("No other tasks in queue.", show_alert=True)
@@ -56,7 +59,7 @@ async def queue_answer(app, callback_query):
     if size == 0:
         await callback_query.answer("Queue is empty.", show_alert=True)
         try:
-            await callback_query.edit_message_text("<b>🥱 No active encodes in queue.</b>")
+            await callback_query.edit_message_text(f"🥱 {bsc('NO ACTIVE ENCODES IN QUEUE.')}")
         except MessageNotModified:
             pass
         return
@@ -64,12 +67,13 @@ async def queue_answer(app, callback_query):
         pos = size - 1
     taskpos = pos + 1
     tasktitle = html.escape(await get_title(pos))
-    status_label = "🟢 Running" if pos == 0 else "⏳ Waiting"
+    status_label = f"🟢 {sc('Running')}" if pos == 0 else f"⏳ {sc('Waiting')}"
     try:
         await callback_query.edit_message_text(
-            f"<b>📋 {BOT_NAME} — Task Queue ({taskpos}/{size})</b>\n\n"
-            f"<b>• Status:</b> {status_label}\n"
-            f"<b>• File:</b> <code>{tasktitle}</code>",
+            f"╭── {bsc(f'📋 {BOT_NAME} • TASK QUEUE ({taskpos}/{size})')}\n"
+            f"│ ▸ {sc('Status')}: {status_label}\n"
+            f"│ ▸ {sc('File')}: <code>{tasktitle}</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
             reply_markup=InlineKeyboardMarkup(build_queue_buttons(pos)),
         )
     except MessageNotModified:
@@ -78,40 +82,43 @@ async def queue_answer(app, callback_query):
 
 
 @app.on_message(filters.command(["queue"]))
-async def queue_message(app, message):
+async def queue_message(client, message):
     c = await check_chat(message, chat="Both")
     if not c:
         return
-    await AddUserToDatabase(app, message)
-    msg = await message.reply_text("<b>🔍 Checking queue...</b>")
+    await AddUserToDatabase(client, message)
+    msg = await message.reply_text(f"🔍 {bsc('CHECKING QUEUE...')}")
     size = len(data)
     if size >= 1:
         tasktitle = html.escape(await get_title(0))
         await msg.edit(
             text=(
-                f"<b>📋 {BOT_NAME} — Task Queue (1/{size})</b>\n\n"
-                f"<b>• Status:</b> 🟢 Running\n"
-                f"<b>• File:</b> <code>{tasktitle}</code>"
+                f"╭── {bsc(f'📋 {BOT_NAME} • TASK QUEUE (1/{size})')}\n"
+                f"│ ▸ {sc('Status')}: 🟢 {sc('Running')}\n"
+                f"│ ▸ {sc('File')}: <code>{tasktitle}</code>\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
             ),
             reply_markup=InlineKeyboardMarkup(build_queue_buttons(0)),
         )
     else:
-        await msg.edit("<b>🥱 No active encodes in queue.</b>")
+        await msg.edit(f"🥱 {bsc('NO ACTIVE ENCODES IN QUEUE.')}")
 
 
 @app.on_message(filters.command("clear"))
-async def clear(app, message):
+async def clear(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
         return
-    await AddUserToDatabase(app, message)
+    await AddUserToDatabase(client, message)
     if len(data) > 1:
         current = data[0]
         cleared = len(data) - 1
         data.clear()
         data.append(current)
-        await message.reply(f"<b>🧹 Purged {cleared} queued task(s)!</b> (Current running task kept.)")
+        await message.reply(
+            f"🧹 {bsc(f'PURGED {cleared} QUEUED TASK(S)!')} ({sc('Current running task kept.')})"
+        )
     elif len(data) == 1:
-        await message.reply("<b>ℹ️ Only the currently running task exists; no waiting tasks to purge.</b>")
+        await message.reply(f"ℹ️ {bsc('ONLY THE CURRENT RUNNING TASK EXISTS; NO WAITING TASKS TO PURGE.')}")
     else:
-        await message.reply("<b>🥱 No active encodes in queue.</b>")
+        await message.reply(f"🥱 {bsc('NO ACTIVE ENCODES IN QUEUE.')}")

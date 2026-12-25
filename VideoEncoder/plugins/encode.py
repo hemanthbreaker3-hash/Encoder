@@ -1,98 +1,167 @@
 import asyncio
 
-from pyrogram import Client, filters
+from pyrogram import filters
 
-from .. import app, data
+from .. import BOT_HANDLE, BOT_NAME, app, data
+from ..utils.cmd_parser import parse_command_flags
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat
 from ..utils.tasks import handle_tasks
+from ..utils.ui_style import bsc, sc
+
+
+def _has_tg_media(message) -> bool:
+    return bool(
+        (
+            message.reply_to_message
+            and (message.reply_to_message.video or message.reply_to_message.document)
+        )
+        or (message.video or message.document)
+    )
+
+
+async def _enqueue_or_run(message, mode: str):
+    data.append(message)
+    if len(data) == 1:
+        await handle_tasks(message, mode)
+    else:
+        await message.reply(
+            f"⏳ {bsc('ADDED TO QUEUE')} — {sc('Position')}: <code>#{len(data)}</code>"
+        )
+    await asyncio.sleep(1)
 
 
 @app.on_message(filters.command("dl"))
-async def encode_video(app, message):
+async def encode_video(client, message):
     c = await check_chat(message, chat="Both")
     if not c:
         return
-    await AddUserToDatabase(app, message)
+    await AddUserToDatabase(client, message)
 
-    if not (
-        message.reply_to_message
-        and (message.reply_to_message.video or message.reply_to_message.document)
-    ) and not (message.video or message.document):
+    parsed = parse_command_flags(message.text or message.caption)
+    if parsed["url"]:
+        await _enqueue_or_run(message, "url")
+        return
+
+    if not _has_tg_media(message):
         await message.reply(
-            "<b>⚠️ No media found!</b>\nPlease reply to a video/document or attach one with <code>/dl</code>."
+            f"╭── {bsc('⚠️ NO MEDIA FOUND!')}\n"
+            f"│ {sc('Reply to a video/document or pass a URL with')} <code>/dl</code>.\n"
+            f"│ ▸ {sc('Encode')}: <code>/dl -en 480p,720p</code>\n"
+            f"│ ▸ {sc('Compress')}: <code>/dl -cm 480p,720p</code>\n"
+            f"│ ▸ {sc('Rename')}: <code>/dl -en 720p -n My Movie.mkv</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
 
-    data.append(message)
-    if len(data) == 1:
-        await handle_tasks(message, "tg")
-    else:
-        await message.reply(f"<b>⏳ Added to Queue</b> — Position: <code>#{len(data)}</code>")
-    await asyncio.sleep(1)
+    await _enqueue_or_run(message, "tg")
+
+
+@app.on_message(filters.command(["en", "encode"]))
+async def quick_encode(client, message):
+    c = await check_chat(message, chat="Both")
+    if not c:
+        return
+    await AddUserToDatabase(client, message)
+
+    parsed = parse_command_flags(message.text or message.caption)
+    if parsed["url"]:
+        await _enqueue_or_run(message, "url")
+        return
+
+    if not _has_tg_media(message):
+        await message.reply(
+            f"╭── {bsc('🎬 ENCODE COMMAND USAGE')}\n"
+            f"│ ▸ {sc('Reply to video')}: <code>/en 480p</code> {sc('or')} <code>/en 480p,720p,1080p</code>\n"
+            f"│ ▸ {sc('Direct URL')}: <code>/en https://link/video.mkv 480p,720p</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        return
+
+    await _enqueue_or_run(message, "tg")
+
+
+@app.on_message(filters.command(["cm", "compress"]))
+async def quick_compress(client, message):
+    c = await check_chat(message, chat="Both")
+    if not c:
+        return
+    await AddUserToDatabase(client, message)
+
+    parsed = parse_command_flags(message.text or message.caption)
+    if parsed["url"]:
+        await _enqueue_or_run(message, "url")
+        return
+
+    if not _has_tg_media(message):
+        await message.reply(
+            f"╭── {bsc('🗜 COMPRESS COMMAND USAGE')}\n"
+            f"│ ▸ {sc('Reply to video')}: <code>/cm 480p</code> {sc('or')} <code>/cm 480p,720p</code>\n"
+            f"│ ▸ {sc('Direct URL')}: <code>/cm https://link/video.mkv 480p,720p</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        return
+
+    await _enqueue_or_run(message, "tg")
 
 
 @app.on_message(filters.command("af"))
-async def audio_features(app, message):
+async def audio_features(client, message):
     c = await check_chat(message, chat="Both")
     if not c:
         return
-    await AddUserToDatabase(app, message)
+    await AddUserToDatabase(client, message)
 
-    if not (
-        message.reply_to_message
-        and (message.reply_to_message.video or message.reply_to_message.document)
-    ) and not (message.video or message.document):
+    if not _has_tg_media(message):
         await message.reply(
-            "<b>⚠️ No media found!</b>\nPlease reply to a multi-audio video/document with <code>/af</code>."
+            f"╭── {bsc('⚠️ NO MEDIA FOUND!')}\n"
+            f"│ {sc('Reply to a multi-audio video/document with')} <code>/af</code>.\n"
+            f"│ ▸ {sc('Optional flags')}: <code>/af -en 480p,720p</code> {sc('or')} <code>/af -cm 720p</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
 
-    data.append(message)
-    if len(data) == 1:
-        await handle_tasks(message, "af")
-    else:
-        await message.reply(f"<b>⏳ Added to Queue</b> — Position: <code>#{len(data)}</code>")
-    await asyncio.sleep(1)
+    await _enqueue_or_run(message, "af")
 
 
 @app.on_message(filters.command("ddl"))
-async def url_encode(app, message):
+async def url_encode(client, message):
     c = await check_chat(message, chat="Both")
     if not c:
         return
-    await AddUserToDatabase(app, message)
+    await AddUserToDatabase(client, message)
 
-    if not message.text or len(message.text.split()) < 2:
-        await message.reply_text("<b>⚠️ Usage:</b> <code>/ddl [url] | [optional_filename]</code>")
-        return
-
-    data.append(message)
-    if len(data) == 1:
-        await handle_tasks(message, "url")
-    else:
-        await message.reply(f"<b>⏳ Added to Queue</b> — Position: <code>#{len(data)}</code>")
-    await asyncio.sleep(1)
-
-
-@app.on_message(filters.command("batch"))
-async def batch_encode(app, message):
-    c = await check_chat(message, chat="Both")
-    if not c:
-        return
-    await AddUserToDatabase(app, message)
-
-    has_url = bool(message.text and len(message.text.split()) >= 2)
-    has_reply_doc = bool(message.reply_to_message and message.reply_to_message.document)
-    if not has_url and not has_reply_doc:
+    parsed = parse_command_flags(message.text or message.caption)
+    if not parsed["url"]:
         await message.reply_text(
-            "<b>⚠️ Usage:</b> <code>/batch [url]</code> or reply to a compressed archive with <code>/batch</code>."
+            f"╭── {bsc('🔗 DIRECT LINK ENCODE USAGE')}\n"
+            f"│ ▸ <code>/ddl [url] | [optional_name]</code>\n"
+            f"│ ▸ <code>/ddl [url] -en 480p,720p</code>\n"
+            f"│ ▸ <code>/ddl [url] -cm 480p,720p</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
 
-    data.append(message)
-    if len(data) == 1:
-        await handle_tasks(message, "batch")
-    else:
-        await message.reply(f"<b>⏳ Added to Queue</b> — Position: <code>#{len(data)}</code>")
-    await asyncio.sleep(1)
+    await _enqueue_or_run(message, "url")
+
+
+@app.on_message(filters.command("batch"))
+async def batch_encode(client, message):
+    c = await check_chat(message, chat="Both")
+    if not c:
+        return
+    await AddUserToDatabase(client, message)
+
+    parsed = parse_command_flags(message.text or message.caption)
+    has_url = bool(parsed["url"])
+    has_reply_doc = bool(message.reply_to_message and message.reply_to_message.document)
+    if not has_url and not has_reply_doc:
+        await message.reply_text(
+            f"╭── {bsc('📦 BATCH ENCODE USAGE')}\n"
+            f"│ ▸ <code>/batch [url] [-en/-cm 480p,720p]</code>\n"
+            f"│ ▸ {sc('Or reply to an archive with')} <code>/batch -cm 480p,720p</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        return
+
+    await _enqueue_or_run(message, "batch")

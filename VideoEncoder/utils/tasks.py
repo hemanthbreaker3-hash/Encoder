@@ -1,6 +1,7 @@
 import asyncio
 import html
 import os
+import re
 import time
 import traceback
 from urllib.parse import unquote_plus
@@ -10,8 +11,9 @@ from pyrogram.errors.exceptions.bad_request_400 import (
     MessageNotModified,
 )
 
-from .. import BOT_NAME, LOGGER, data, download_dir, video_mimetype
+from .. import BOT_HANDLE, BOT_NAME, LOGGER, data, download_dir, video_mimetype
 from ..video_utils.audio_selector import AudioSelect
+from .cmd_parser import parse_command_flags
 from .direct_link_generator import direct_link_generator
 from .display_progress import progress_for_pyrogram
 from .encoding import get_media_streams
@@ -22,11 +24,14 @@ from .helper import (
     handle_extract,
     handle_url,
 )
+from .task_tracker import clear_task, start_task, update_task
+from .ui_style import bsc, sc
 from .uploads.drive import _get_file_id
 from .uploads.drive.download import Downloader
 
 
 async def on_task_complete():
+    clear_task()
     delete_downloads()
     if not data:
         return
@@ -38,8 +43,8 @@ async def on_task_complete():
     text_content = message.text or message.caption
 
     if text_content:
-        text = text_content.split(None, 1)
-        command = text[0].lower()
+        parsed = parse_command_flags(text_content)
+        command = parsed["cmd"]
         if "/ddl" in command:
             await handle_tasks(message, "url")
         elif "/batch" in command:
@@ -48,6 +53,8 @@ async def on_task_complete():
             await handle_tasks(message, "tg")
         elif "/af" in command:
             await handle_tasks(message, "af")
+        elif command in ("/en", "/encode", "/cm", "/compress"):
+            await handle_tasks(message, "url" if parsed["url"] else "tg")
         else:
             if message.document or message.video:
                 if message.document and message.document.mime_type not in video_mimetype:
@@ -64,7 +71,23 @@ async def on_task_complete():
 async def handle_tasks(message, mode):
     msg = None
     try:
-        msg = await message.reply_text(f"<b>💠 {BOT_NAME} — Initializing download...</b>")
+        _p = parse_command_flags(message.text or message.caption)
+        _init_name = _p.get("custom_name") or (
+            (message.reply_to_message.video.file_name if (message.reply_to_message and message.reply_to_message.video) else None)
+            or (message.reply_to_message.document.file_name if (message.reply_to_message and message.reply_to_message.document) else None)
+            or (message.video.file_name if message.video else None)
+            or (message.document.file_name if message.document else None)
+            or (os.path.basename(_p["url"].split("?")[0]) if _p.get("url") else "Media Task")
+        )
+        start_task(
+            user_id=message.from_user.id if message.from_user else 0,
+            chat_id=message.chat.id if message.chat else 0,
+            filename=_init_name,
+            stage="Downloading",
+            mode=_p["mode"],
+            quality=",".join(f"{q}p" if q and q != "OG" else "Source" for q in _p["qualities"]),
+        )
+        msg = await message.reply_text(f"💠 {bsc(f'{BOT_NAME} • INITIALIZING DOWNLOAD...')}")
         if mode == "tg":
             await tg_task(message, msg)
         elif mode == "url":
@@ -80,7 +103,7 @@ async def handle_tasks(message, mode):
     except MessageIdInvalid:
         if msg:
             try:
-                await msg.edit("<b>🛑 Download Cancelled!</b>")
+                await msg.edit(f"🛑 {bsc('DOWNLOAD CANCELLED!')}")
             except Exception:
                 pass
     except FileNotFoundError:
@@ -88,29 +111,38 @@ async def handle_tasks(message, mode):
         LOGGER.error(traceback.format_exc())
     except Exception as e:
         LOGGER.error(traceback.format_exc())
-        await message.reply(text=f"<b>❌ Error:</b> <code>{html.escape(str(e))}</code>")
+        await message.reply(text=f"❌ {bsc('ERROR')}: <code>{html.escape(str(e))}</code>")
     finally:
         await on_task_complete()
 
 
 async def tg_task(message, msg):
+    parsed = parse_command_flags(message.text or message.caption)
     filepath = await handle_tg_down(message, msg)
     if not filepath:
-        await msg.edit("<b>❌ Download failed or no media file found.</b>")
+        await msg.edit(f"❌ {bsc('DOWNLOAD FAILED OR NO MEDIA FILE FOUND.')}")
         return
-    await msg.edit(f"<b>🎬 {BOT_NAME} — Starting FFmpeg encode...</b>")
-    await handle_encode(filepath, message, msg)
+    await msg.edit(f"🎬 {bsc(f'{BOT_NAME} • STARTING FFMPEG...')}")
+    await handle_encode(
+        filepath,
+        message,
+        msg,
+        mode=parsed["mode"],
+        qualities=parsed["qualities"],
+        custom_name=parsed["custom_name"],
+    )
 
 
 async def af_task(message, msg):
+    parsed = parse_command_flags(message.text or message.caption)
     filepath = await handle_tg_down(message, msg)
     if not filepath:
-        await msg.edit("<b>❌ Download failed or no media file found.</b>")
+        await msg.edit(f"❌ {bsc('DOWNLOAD FAILED OR NO MEDIA FILE FOUND.')}")
         return
 
     streams = get_media_streams(filepath)
     if not streams:
-        await msg.edit("<b>❌ Could not retrieve media streams from this file.</b>")
+        await msg.edit(f"❌ {bsc('COULD NOT RETRIEVE MEDIA STREAMS FROM THIS FILE.')}")
         if os.path.isfile(filepath):
             os.remove(filepath)
         return
@@ -118,8 +150,8 @@ async def af_task(message, msg):
     audio_count = sum(1 for s in streams if s.get("codec_type") == "audio")
     if audio_count < 2:
         await msg.edit(
-            f"<b>ℹ️ This file only has {audio_count} audio track(s).</b>\n"
-            f"At least 2 audio tracks are required for <code>/af</code> reordering. Use <code>/dl</code> to encode directly."
+            f"ℹ️ {bsc(f'THIS FILE ONLY HAS {audio_count} AUDIO TRACK(S).')}\n"
+            f"{sc('At least 2 audio tracks are required for')} <code>/af</code>. {sc('Use')} <code>/dl</code> {sc('to encode directly.')}"
         )
         if os.path.isfile(filepath):
             os.remove(filepath)
@@ -141,58 +173,81 @@ async def af_task(message, msg):
                 pass
         return
 
-    msg = await message.reply(f"<b>🎬 {BOT_NAME} — Encoding with custom audio order...</b>")
-    await handle_encode(filepath, message, msg, audio_map)
+    msg = await message.reply(f"🎬 {bsc(f'{BOT_NAME} • ENCODING WITH CUSTOM AUDIO ORDER...')}")
+    await handle_encode(
+        filepath,
+        message,
+        msg,
+        audio_map=audio_map,
+        mode=parsed["mode"],
+        qualities=parsed["qualities"],
+        custom_name=parsed["custom_name"],
+    )
 
 
 async def url_task(message, msg):
-    filepath = await handle_download_url(message, msg, False)
+    parsed = parse_command_flags(message.text or message.caption)
+    filepath = await handle_download_url(message, msg, False, parsed=parsed)
     if not filepath:
         return
-    await msg.edit_text(f"<b>🎬 {BOT_NAME} — Starting FFmpeg encode...</b>")
-    await handle_encode(filepath, message, msg)
+    await msg.edit_text(f"🎬 {bsc(f'{BOT_NAME} • STARTING FFMPEG...')}")
+    await handle_encode(
+        filepath,
+        message,
+        msg,
+        mode=parsed["mode"],
+        qualities=parsed["qualities"],
+        custom_name=parsed["custom_name"],
+    )
 
 
 async def batch_task(message, msg):
+    parsed = parse_command_flags(message.text or message.caption)
     if message.reply_to_message:
         filepath = await handle_tg_down(message, msg, mode="reply")
     else:
-        filepath = await handle_download_url(message, msg, True)
+        filepath = await handle_download_url(message, msg, True, parsed=parsed)
     if not filepath:
-        await msg.edit("<b>❌ No archive or folder found for batch encode!</b>")
+        await msg.edit(f"❌ {bsc('NO ARCHIVE OR FOLDER FOUND FOR BATCH ENCODE!')}")
         return
     if os.path.isfile(filepath):
         path = await get_zip_folder(filepath)
         await handle_extract(filepath)
         if not os.path.isdir(path):
-            await msg.edit("<b>❌ Archive extraction failed!</b>")
+            await msg.edit(f"❌ {bsc('ARCHIVE EXTRACTION FAILED!')}")
             return
         filepath = path
     if os.path.isdir(filepath):
         path = filepath
     else:
-        await msg.edit("<b>❌ Batch source could not be resolved.</b>")
+        await msg.edit(f"❌ {bsc('BATCH SOURCE COULD NOT BE RESOLVED.')}")
         return
 
-    await msg.edit(f"<b>📦 {BOT_NAME} — Batch Encode Started!</b>")
+    await msg.edit(f"📦 {bsc(f'{BOT_NAME} • BATCH ENCODE STARTED!')}")
     sentfiles = []
     for dirpath, _subdir, files_ in sorted(os.walk(path)):
         for i in sorted(files_):
-            msg_ = await message.reply(f"<b>🎬 Encoding:</b> <code>{html.escape(i)}</code>")
+            msg_ = await message.reply(f"🎬 {bsc('ENCODING')}: <code>{html.escape(i)}</code>")
             fpath = os.path.join(dirpath, i)
             try:
-                await msg.edit(f"<b>📦 {BOT_NAME} — Batch Encoding</b>\n<b>• Current:</b> <code>{html.escape(i)}</code>")
+                await msg.edit(f"📦 {bsc(f'{BOT_NAME} • BATCH ENCODING')}\n▸ {sc('Current')}: <code>{html.escape(i)}</code>")
             except Exception:
                 pass
             try:
-                url = await handle_encode(fpath, message, msg_)
+                url = await handle_encode(
+                    fpath,
+                    message,
+                    msg_,
+                    mode=parsed["mode"],
+                    qualities=parsed["qualities"],
+                )
             except Exception as e:
-                await msg_.edit(f"<b>❌ Failed:</b> <code>{html.escape(str(e))}</code>\n<i>Continuing batch...</i>")
+                await msg_.edit(f"❌ {bsc('FAILED')}: <code>{html.escape(str(e))}</code>\n<i>{sc('Continuing batch...')}</i>")
                 continue
             else:
                 sentfiles.append((i, url))
 
-    text = f"<b>✨ {BOT_NAME} — #EncodedFiles</b>\n\n"
+    text = f"✨ {bsc(f'{BOT_NAME} • #ENCODEDFILES')}\n\n"
     quote = True
     first_index = None
     all_amount = 1
@@ -214,33 +269,41 @@ async def batch_task(message, msg):
         text = futtext
 
     if not sentfiles:
-        text = "<b>ℹ️ No files were encoded in this batch.</b>"
+        text = f"ℹ️ {bsc('NO FILES WERE ENCODED IN THIS BATCH.')}"
     thing = await message.reply_text(text, quote=quote, disable_web_page_preview=True)
     if first_index is None:
         first_index = thing
     summary_link = first_index.link or "See message below"
     await msg.edit(
-        f"<b>✅ {BOT_NAME} — Batch Encode Complete!</b>\n<b>• Summary:</b> {summary_link}",
+        f"✅ {bsc(f'{BOT_NAME} • BATCH ENCODE COMPLETE!')}\n▸ {sc('Summary')}: {summary_link}",
         disable_web_page_preview=True,
     )
 
 
-async def handle_download_url(message, msg, batch):
-    raw_arg = message.text.split(None, 1)[1].strip()
-    custom_file_name = None
+def _sanitize_filename(name: str) -> str:
+    clean = re.sub(r'[\\/*?:"<>|\r\n]+', "_", (name or "").strip())
+    clean = clean.strip(". ")
+    return clean[:180] if clean else ""
 
-    if "|" in raw_arg and not batch:
-        url, c_file_name = raw_arg.split("|", maxsplit=1)
-        url = url.strip()
-        if c_file_name.strip():
-            custom_file_name = c_file_name.strip()
-    elif " " in raw_arg and not batch:
-        parts = raw_arg.split()
-        url = parts[0]
-        if len(parts) > 1:
-            custom_file_name = " ".join(parts[1:])
-    else:
-        url = raw_arg
+
+async def handle_download_url(message, msg, batch, parsed=None):
+    if parsed is None:
+        parsed = parse_command_flags(message.text or message.caption)
+
+    url = parsed.get("url")
+    custom_file_name = parsed.get("custom_name") if not batch else None
+
+    if not url:
+        # Fallback if user passed a bare link without http scheme
+        raw_parts = (message.text or message.caption or "").split(None, 1)
+        if len(raw_parts) > 1:
+            candidate = raw_parts[1].strip().split()[0]
+            if candidate.startswith(("http://", "https://")):
+                url = candidate
+
+    if not url:
+        await msg.edit(f"❌ {bsc('NO VALID URL FOUND IN COMMAND.')}")
+        return None
 
     downloader_drive = None
     if "drive.google.com" in url:
@@ -255,6 +318,7 @@ async def handle_download_url(message, msg, batch):
         if not custom_file_name:
             custom_file_name = unquote_plus(os.path.basename(url.split("?")[0]))
 
+    custom_file_name = _sanitize_filename(custom_file_name)
     if not custom_file_name:
         custom_file_name = f"video_{int(time.time())}.mkv"
 
@@ -264,7 +328,7 @@ async def handle_download_url(message, msg, batch):
             downloader_drive = Downloader()
         await downloader_drive.handle_drive(msg, url, custom_file_name, batch)
     else:
-        await handle_url(url, filepath, msg)
+        filepath = await handle_url(url, filepath, msg)
     return filepath
 
 
