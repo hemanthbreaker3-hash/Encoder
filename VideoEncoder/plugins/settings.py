@@ -1,11 +1,26 @@
-from pyrogram import Client, filters
-from pyrogram.types import Message
+import html
+import json
+import os
+import time
 
-from .. import app, BOT_HANDLE, BOT_NAME
+from pyrogram import Client, filters
+from pyrogram.errors import MessageNotModified
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, memory_file
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat, output
-from ..utils.settings import OpenSettings
+from ..utils.settings import OpenSettings, UserCustomSettings, _collect_user_summary
+from ..utils.ui_style import bsc, btn, sc
+
+# Pending per-user settings input state keyed by (chat_id, user_id)
+_user_set_state = {}
+_USET_TIMEOUT = 120
 
 
 @app.on_message(filters.command("reset"))
@@ -16,7 +31,7 @@ async def reset(bot: Client, update: Message):
     await db.delete_user(update.from_user.id)
     await db.add_user(update.from_user.id)
     await update.reply(
-        text=f"<b>✅ {BOT_NAME} — Settings reset to defaults!</b>",
+        text=f"✦ {bsc(f'{BOT_NAME} • SETTINGS RESET TO DEFAULTS!')}",
         reply_markup=output,
     )
 
@@ -27,8 +42,223 @@ async def settings_handler(bot: Client, event: Message):
     if not c:
         return
     await AddUserToDatabase(bot, event)
-    editable = await event.reply_text("<b>⚙️ Loading settings panel...</b>")
+    editable = await event.reply_text(f"⚙️ {bsc('LOADING SETTINGS PANEL...')}")
     await OpenSettings(editable, user_id=event.from_user.id)
+
+
+@app.on_callback_query(filters.regex("^uset:"), group=1)
+async def user_settings_callbacks(client: Client, cb: CallbackQuery):
+    uid = cb.from_user.id
+    key = (cb.message.chat.id, uid)
+    action = cb.data.split(":", 1)[1]
+
+    try:
+        if action == "menu":
+            _user_set_state.pop(key, None)
+            await UserCustomSettings(cb.message, user_id=uid)
+            await cb.answer()
+
+        elif action == "reset":
+            _user_set_state.pop(key, None)
+            await db.delete_user(uid)
+            await db.add_user(uid)
+            await cb.answer("♻️ Your settings have been reset to defaults!", show_alert=True)
+            await OpenSettings(cb.message, user_id=uid)
+
+        elif action == "backup":
+            payload = await db.export_user_settings(uid)
+            raw_json = json.dumps(payload, indent=2, ensure_ascii=False)
+            fname = f"{BOT_NAME}_settings_{uid}.json"
+            doc_file = memory_file(name=fname, contents=raw_json, bytes=True)
+            await cb.answer("📤 Exporting your settings backup...")
+            await cb.message.reply_document(
+                document=doc_file,
+                caption=(
+                    f"╭── {bsc(f'✦ {BOT_NAME} • SETTINGS BACKUP ✦')}\n"
+                    f"│ ▸ {sc('File')}: <code>{fname}</code>\n"
+                    f"│ ▸ {sc('Fields')}: <code>{len(payload['settings'])}</code> {sc('saved')}\n"
+                    f"│ ▸ {sc('Restore')}: {sc('Open')} <code>/settings</code> → <b>{sc('Import Settings')}</b>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                ),
+            )
+
+        elif action == "view_thumb":
+            thumb_id = await db.get_thumbnail(uid)
+            if thumb_id:
+                await cb.answer("🖼 Sending your custom thumbnail...")
+                await cb.message.reply_photo(
+                    photo=thumb_id,
+                    caption=f"🖼 {bsc('YOUR ACTIVE CUSTOM THUMBNAIL')}\n<i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
+                )
+            else:
+                await cb.answer("No custom thumbnail set yet.", show_alert=True)
+
+        elif action == "del_thumb":
+            await db.set_thumbnail(uid, None)
+            await cb.answer("🗑 Custom thumbnail deleted!", show_alert=True)
+            await UserCustomSettings(cb.message, user_id=uid)
+
+        elif action == "del_meta":
+            await db.set_user_metadata(uid, None)
+            await cb.answer("🗑 Manual metadata cleared (reverted to default).", show_alert=True)
+            await UserCustomSettings(cb.message, user_id=uid)
+
+        elif action == "del_cap":
+            await db.set_user_caption(uid, None)
+            await cb.answer("🗑 Custom caption cleared (reverted to filename).", show_alert=True)
+            await UserCustomSettings(cb.message, user_id=uid)
+
+        elif action == "del_wm":
+            await db.set_user_watermark(uid, None)
+            await cb.answer("🗑 Manual watermark cleared (reverted to default).", show_alert=True)
+            await UserCustomSettings(cb.message, user_id=uid)
+
+        elif action in ("set_thumb", "set_meta", "set_cap", "set_wm", "import"):
+            prompts = {
+                "set_thumb": (
+                    f"╭── {bsc('🖼 SET CUSTOM THUMBNAIL')}\n"
+                    f"│ {sc('Send any photo now to save it as your personal upload thumbnail.')}"
+                ),
+                "set_meta": (
+                    f"╭── {bsc('🏷 SET MANUAL METADATA')}\n"
+                    f"│ {sc('Send your custom FFmpeg metadata tag:')}\n"
+                    f"│ <i>{sc('Example')}:</i> <code>Encoded By {BOT_HANDLE}</code>"
+                ),
+                "set_cap": (
+                    f"╭── {bsc('📝 SET CUSTOM UPLOAD CAPTION')}\n"
+                    f"│ {sc('Send your custom caption text (HTML supported).')}\n"
+                    f"│ {bsc('◈ Variables')}: <code>{{filename}}</code> • <code>{{size}}</code> • <code>{{duration}}</code>\n"
+                    f"│ <code>{{resolution}}</code> • <code>{{codec}}</code> • <code>{{brand}}</code>"
+                ),
+                "set_wm": (
+                    f"╭── {bsc('💧 SET MANUAL WATERMARK TEXT')}\n"
+                    f"│ {sc('Send your custom watermark text:')}\n"
+                    f"│ <i>{sc('Example')}:</i> <code>{BOT_HANDLE}</code>"
+                ),
+                "import": (
+                    f"╭── {bsc('📥 IMPORT SETTINGS BACKUP')}\n"
+                    f"│ {sc('Send your exported')} <code>.json</code> {sc('settings backup file now.')}\n"
+                    f"│ {sc('All video, audio, thumbnail, metadata, watermark & caption settings will be restored.')}"
+                ),
+            }
+            _user_set_state[key] = {
+                "action": action,
+                "expires": time.time() + _USET_TIMEOUT,
+                "msg": cb.message,
+            }
+            cancel_cb = "uset:cancel_main" if action == "import" else "uset:cancel"
+            await cb.message.edit_text(
+                prompts[action] + f"\n╰── <i>{sc(f'Send your reply within {_USET_TIMEOUT}s or tap Cancel')}</i>",
+                disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup([[btn("✖️ Cancel", callback_data=cancel_cb)]]),
+            )
+            await cb.answer()
+
+        elif action == "cancel":
+            _user_set_state.pop(key, None)
+            await cb.answer("Cancelled.")
+            await UserCustomSettings(cb.message, user_id=uid)
+
+        elif action == "cancel_main":
+            _user_set_state.pop(key, None)
+            await cb.answer("Cancelled.")
+            await OpenSettings(cb.message, user_id=uid)
+
+    except MessageNotModified:
+        await cb.answer()
+    except Exception as e:
+        LOGGER.error(f"User settings callback error ({action}): {e}")
+        try:
+            await cb.answer(f"Error: {e}", show_alert=True)
+        except Exception:
+            pass
+
+
+@app.on_message(filters.incoming, group=3)
+async def user_settings_input_listener(client: Client, message: Message):
+    if not message.from_user or not message.chat:
+        return
+    uid = message.from_user.id
+    key = (message.chat.id, uid)
+    state = _user_set_state.get(key)
+    if not state:
+        return
+
+    if time.time() > state["expires"]:
+        _user_set_state.pop(key, None)
+        return
+
+    action = state["action"]
+    if message.text and message.text.startswith("/"):
+        return
+
+    panel_msg = state["msg"]
+    _user_set_state.pop(key, None)
+
+    try:
+        if action == "set_thumb":
+            if not message.photo:
+                await message.reply_text(f"❌ {bsc('PLEASE SEND A PHOTO TO SET YOUR THUMBNAIL.')}")
+                return
+            await db.set_thumbnail(uid, message.photo.file_id)
+            await message.reply_text(f"✅ {bsc('PERSONAL THUMBNAIL SAVED!')}")
+            await UserCustomSettings(panel_msg, user_id=uid)
+
+        elif action == "set_meta":
+            val = (message.text or "").strip()
+            if not val:
+                await message.reply_text(f"❌ {bsc('METADATA TEXT CANNOT BE EMPTY.')}")
+                return
+            await db.set_user_metadata(uid, val)
+            await db.set_metadata_w(uid, True)
+            await message.reply_text(f"✅ {bsc('MANUAL METADATA SAVED')}: <code>{html.escape(val)}</code>")
+            await UserCustomSettings(panel_msg, user_id=uid)
+
+        elif action == "set_cap":
+            val = (message.text or "").strip()
+            if not val:
+                await message.reply_text(f"❌ {bsc('CAPTION TEXT CANNOT BE EMPTY.')}")
+                return
+            await db.set_user_caption(uid, val)
+            await message.reply_text(f"✅ {bsc('CUSTOM UPLOAD CAPTION SAVED!')}")
+            await UserCustomSettings(panel_msg, user_id=uid)
+
+        elif action == "set_wm":
+            val = (message.text or "").strip()
+            if not val:
+                await message.reply_text(f"❌ {bsc('WATERMARK TEXT CANNOT BE EMPTY.')}")
+                return
+            await db.set_user_watermark(uid, val)
+            await message.reply_text(f"✅ {bsc('MANUAL WATERMARK SAVED')}: <code>{html.escape(val)}</code>")
+            await UserCustomSettings(panel_msg, user_id=uid)
+
+        elif action == "import":
+            if not message.document:
+                await message.reply_text(f"❌ {bsc('PLEASE UPLOAD A .JSON SETTINGS BACKUP FILE.')}")
+                return
+            tmp_path = await client.download_media(
+                message.document,
+                file_name=os.path.join(download_dir, f"import_{uid}_{int(time.time())}.json"),
+            )
+            try:
+                with open(tmp_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                restored_count = await db.import_user_settings(uid, payload)
+                await message.reply_text(
+                    f"╭── {bsc('📥 SETTINGS IMPORTED SUCCESSFULLY!')}\n"
+                    f"│ ▸ {sc('Restored Fields')}: <code>{restored_count}</code>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                )
+                await OpenSettings(panel_msg, user_id=uid)
+            finally:
+                if tmp_path and os.path.isfile(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
+    except Exception as e:
+        await message.reply_text(f"❌ {bsc('FAILED TO PROCESS SETTING')}: <code>{html.escape(str(e))}</code>")
 
 
 @app.on_message(filters.command("vset"))
@@ -46,105 +276,39 @@ async def settings_viewer(bot: Client, event: Message):
         try:
             user_id = int(event.command[1])
         except ValueError:
-            await event.reply_text("<b>❌ Invalid User ID.</b>\nUsage: <code>/vset [user_id]</code>")
+            await event.reply_text(f"❌ {bsc('INVALID USER ID.')}\n{sc('Usage')}: <code>/vset [user_id]</code>")
             return
 
-    reframe_map = {"4": "4", "8": "8", "16": "16"}
-    reframe = reframe_map.get(await db.get_reframe(user_id), "Pass")
-
-    frame_map = {
-        "ntsc": "NTSC",
-        "pal": "PAL",
-        "film": "FILM",
-        "23.976": "23.976",
-        "30": "30",
-        "60": "60",
-    }
-    frame = frame_map.get(await db.get_frame(user_id), "Source")
-
-    preset_map = {
-        "uf": "UltraFast",
-        "sf": "SuperFast",
-        "vf": "VeryFast",
-        "f": "Fast",
-        "m": "Medium",
-        "s": "Slow",
-        "sl": "Slower",
-        "vs": "VerySlow",
-    }
-    pre = preset_map.get(await db.get_preset(user_id), "SuperFast")
-
-    crf = await db.get_crf(user_id)
-
-    res_map = {
-        "OG": "Source",
-        "1080": "1080p",
-        "720": "720p",
-        "576": "576p",
-        "540": "540p",
-        "480": "480p",
-        "360": "360p",
-        "240": "240p",
-        "1440": "2K",
-        "2160": "4K",
-    }
-    res = res_map.get(await db.get_resolution(user_id), "Source")
-
-    ex = await db.get_extensions(user_id)
-    extensions = ex if ex in ("MP4", "MKV", "AVI") else "MKV"
-
-    audio_map = {
-        "dd": "AC3",
-        "aac": "AAC",
-        "vorbis": "VORBIS",
-        "alac": "ALAC",
-        "opus": "OPUS",
-        "copy": "Source",
-    }
-    audio = audio_map.get(await db.get_audio(user_id), "Source")
-
-    bit = await db.get_bitrate(user_id)
-    bitrate = f"{bit}K" if bit in ("400", "320", "256", "224", "192", "160", "128") else "Source"
-
-    sr_map = {"44.1K": "44.1kHz", "48K": "48kHz"}
-    sample = sr_map.get(await db.get_samplerate(user_id), "Source")
-
-    ch_map = {"1.0": "Mono", "2.0": "Stereo", "2.1": "2.1", "5.1": "5.1", "7.1": "7.1"}
-    channels = ch_map.get(await db.get_channels(user_id), "Source")
-
-    m = await db.get_metadata_w(user_id)
-    metadata = f"{BOT_NAME} ({BOT_HANDLE})" if m else "Disabled"
-
-    hevc_on = (await db.get_hevc(user_id)) is True
-    aspect_on = (await db.get_aspect(user_id)) is True
-    tune_on = (await db.get_tune(user_id)) is True
-    bits_on = (await db.get_bits(user_id)) is True
-    cabac_on = (await db.get_cabac(user_id)) is True
-    hardsub_on = (await db.get_hardsub(user_id)) is True
-    softsub_on = (await db.get_subtitles(user_id)) is True
-    wm_on = (await db.get_watermark(user_id)) is True
-    motion_on = (await db.get_motion_watermark(user_id)) is True
-    opacity = await db.get_motion_opacity(user_id)
-    drive_on = (await db.get_drive(user_id)) is True
-    doc_on = (await db.get_upload_as_doc(user_id)) is True
+    s = await _collect_user_summary(user_id)
+    thumb_lbl = "Custom Set" if s["thumb"] else "Auto Frame"
+    meta_lbl = html.escape(s["effective_meta"]) if s["meta_on"] else "Disabled"
+    cap_lbl = html.escape(s["user_caption"]) if s["user_caption"] else "Default (Filename)"
+    wm_lbl = html.escape(s["effective_wm"])
 
     vset = (
-        f"<b>⚙️ {BOT_NAME} — Active Encode Settings</b>\n\n"
-        f"<b>🎬 Video Settings</b>\n"
-        f"• <b>Format:</b> <code>{extensions}</code> | <b>Quality:</b> <code>{res}</code>\n"
-        f"• <b>Codec:</b> <code>{'H.265 (HEVC)' if hevc_on else 'H.264 (AVC)'}</code> | <b>Bits:</b> <code>{'10-bit' if bits_on else '8-bit'}</code>\n"
-        f"• <b>Preset:</b> <code>{pre}</code> | <b>CRF:</b> <code>{crf}</code>\n"
-        f"• <b>Tune:</b> <code>{'Animation' if tune_on else 'Film'}</code> | <b>Aspect:</b> <code>{'16:9' if aspect_on else 'Source'}</code>\n"
-        f"• <b>FPS:</b> <code>{frame}</code> | <b>Reframe:</b> <code>{reframe}</code> | <b>CABAC:</b> {'✅' if cabac_on else '❌'}\n\n"
-        f"<b>🔊 Audio Settings</b>\n"
-        f"• <b>Codec:</b> <code>{audio}</code> | <b>Channels:</b> <code>{channels}</code>\n"
-        f"• <b>Bitrate:</b> <code>{bitrate}</code> | <b>Sample Rate:</b> <code>{sample}</code>\n\n"
-        f"<b>📜 Subtitles &amp; Watermark</b>\n"
-        f"• <b>Hardsub:</b> {'✅' if hardsub_on else '❌'} | <b>Copy Softsubs:</b> {'✅' if softsub_on else '❌'}\n"
-        f"• <b>Metadata:</b> <code>{metadata}</code>\n"
-        f"• <b>Static WM:</b> {'✅' if wm_on else '❌'} | <b>Motion WM:</b> {'✅' if motion_on else '❌'} (Opacity: <code>{opacity}%</code>)\n\n"
-        f"<b>📤 Upload Target</b>\n"
-        f"• <b>Destination:</b> <code>{'Google Drive' if drive_on else 'Telegram'}</code> | <b>Mode:</b> <code>{'Document' if doc_on else 'Video'}</code>\n\n"
-        f"<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>"
+        f"╭── {bsc(f'✦ {BOT_NAME} • FULL ENCODE SETTINGS ✦')}\n"
+        f"│\n"
+        f"│ {bsc('🎬 VIDEO SETTINGS')}\n"
+        f"│ ▸ {sc('Format')}: <code>{s['extensions']}</code>  •  {sc('Quality')}: <code>{s['resolution']}</code>\n"
+        f"│ ▸ {sc('Codec')}: <code>{s['codec']}</code>  •  {sc('Bits')}: <code>{s['bits']}</code>\n"
+        f"│ ▸ {sc('Preset')}: <code>{s['preset']}</code>  •  {sc('CRF')}: <code>{s['crf']}</code>\n"
+        f"│ ▸ {sc('Tune')}: <code>{s['tune']}</code>  •  {sc('Aspect')}: <code>{s['aspect']}</code>\n"
+        f"│ ▸ {sc('FPS')}: <code>{s['frame']}</code>  •  {sc('Reframe')}: <code>{s['reframe']}</code>  •  {sc('CABAC')}: {'✅' if s['cabac'] else '✖️'}\n"
+        f"│\n"
+        f"│ {bsc('🔊 AUDIO SETTINGS')}\n"
+        f"│ ▸ {sc('Codec')}: <code>{s['audio']}</code>  •  {sc('Channels')}: <code>{s['channels']}</code>\n"
+        f"│ ▸ {sc('Bitrate')}: <code>{s['bitrate']}</code>  •  {sc('Sample Rate')}: <code>{s['sample']}</code>\n"
+        f"│\n"
+        f"│ {bsc('✨ SUBTITLES • BRANDING • CUSTOM')}\n"
+        f"│ ▸ {sc('Hardsub')}: {'✅' if s['hardsub'] else '✖️'}  •  {sc('Softsubs')}: {'✅' if s['softsub'] else '✖️'}\n"
+        f"│ ▸ {sc('Thumbnail')}: <code>{thumb_lbl}</code>\n"
+        f"│ ▸ {sc('Metadata')}: <code>{meta_lbl}</code>\n"
+        f"│ ▸ {sc('Watermark')}: {sc('Static')} {'✅' if s['static_wm'] else '✖️'} | {sc('Motion')} {'✅' if s['motion_wm'] else '✖️'} (<code>{wm_lbl}</code>, {s['opacity']}%)\n"
+        f"│ ▸ {sc('Caption')}: <code>{cap_lbl}</code>\n"
+        f"│\n"
+        f"│ {bsc('📤 UPLOAD TARGET')}\n"
+        f"│ ▸ {sc('Destination')}: <code>{'Google Drive' if s['drive'] else 'Telegram'}</code>  •  {sc('Mode')}: <code>{'Document' if s['doc'] else 'Video'}</code>\n"
+        f"│\n"
+        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
     )
     await event.reply_text(vset, reply_markup=output)

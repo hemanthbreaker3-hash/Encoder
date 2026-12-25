@@ -16,11 +16,12 @@ from psutil import (
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from .. import app, BOT_HANDLE, BOT_NAME, BOT_URL, botStartTime
+from .. import BOT_HANDLE, BOT_NAME, BOT_URL, app, botStartTime
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.display_progress import TimeFormatter, humanbytes
 from ..utils.helper import check_chat, delete_downloads, start_but
+from ..utils.ui_style import bsc, sc
 
 SIZE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
 
@@ -43,28 +44,33 @@ async def start_message(client, message):
         cid = message.chat.id if message.chat else "Unknown"
         await message.reply(
             text=(
-                f"<b>🔒 {BOT_NAME} — Access Restricted</b>\n\n"
-                f"You are not authorized to use this bot yet.\n"
-                f"<b>• Your User ID:</b> <code>{uid}</code>\n"
-                f"<b>• Chat ID:</b> <code>{cid}</code>\n\n"
-                f"Ask the bot owner to authorize your ID via <code>/panel</code> or <code>/addchat {uid}</code>.\n"
-                f"<b>📢 Channel:</b> <a href='{BOT_URL}'>{BOT_HANDLE}</a>"
+                f"╭── {bsc(f'🔒 {BOT_NAME} • ACCESS RESTRICTED')}\n"
+                f"│ {sc('You are not authorized to use this bot yet.')}\n"
+                f"│ ▸ {sc('Your User ID')}: <code>{uid}</code>\n"
+                f"│ ▸ {sc('Chat ID')}: <code>{cid}</code>\n"
+                f"│ {sc('Ask the owner or an admin to add you via')} <code>/panel</code>.\n"
+                f"╰── 📢 <a href='{BOT_URL}'>{BOT_HANDLE}</a>"
             ),
             disable_web_page_preview=True,
         )
         return
     await AddUserToDatabase(client, message)
+    mention = message.from_user.mention if message.from_user else "User"
     text = (
-        f"<b>⚡ Welcome to {BOT_NAME} Encoder Bot</b>\n\n"
-        f"Hello {message.from_user.mention if message.from_user else 'User'}!\n"
-        f"I compress, encode, watermark, and remux your videos with precision FFmpeg controls.\n\n"
-        f"<b>📌 Quick Actions:</b>\n"
-        f"• Reply to a video with <code>/dl</code> to encode\n"
-        f"• Reply to a multi-audio video with <code>/af</code> to reorder tracks\n"
-        f"• Use <code>/settings</code> to customize codec, CRF, preset &amp; watermark\n"
-        f"• Use <code>/panel</code> to manage channels, log channel &amp; branding\n"
-        f"• Use <code>/help</code> to view all commands\n\n"
-        f"<b>👑 Powered by:</b> <a href='{BOT_URL}'>{BOT_NAME}</a> ({BOT_HANDLE})"
+        f"╭── {bsc(f'✦ WELCOME TO {BOT_NAME} ENCODER ✦')}\n"
+        f"│\n"
+        f"│ 👋 {sc('Hello')} {mention}!\n"
+        f"│ {sc('High-speed FFmpeg compression, encoding, watermarking & remuxing powered by')} <code>cbgram</code>.\n"
+        f"│\n"
+        f"│ {bsc('◈ QUICK ACTIONS')}\n"
+        f"│ ▸ <code>/dl</code> — {sc('Encode replied/attached video')}\n"
+        f"│ ▸ <code>/af</code> — {sc('Reorder audio tracks & encode')}\n"
+        f"│ ▸ <code>/settings</code> — {sc('Video, Audio, Thumb, Meta, Caption & Backup')}\n"
+        f"│ ▸ <code>/status</code> — {sc('Live system & task telemetry')}\n"
+        f"│ ▸ <code>/panel</code> — {sc('Admin panel (Channels, Admins, Auth, Broadcast)')}\n"
+        f"│ ▸ <code>/help</code> — {sc('Full commands guide')}\n"
+        f"│\n"
+        f"╰── 👑 {bsc('POWERED BY')}: <a href='{BOT_URL}'>{bsc(BOT_NAME)}</a> ({BOT_HANDLE})"
     )
     await message.reply(text=text, disable_web_page_preview=True, reply_markup=start_but)
 
@@ -76,42 +82,41 @@ async def help_message(client, message):
         uid = message.from_user.id if message.from_user else "Unknown"
         await message.reply(
             text=(
-                f"<b>🔒 {BOT_NAME} — Authorized Users Only</b>\n"
-                f"Your User ID: <code>{uid}</code>\n"
-                f"Ask the owner to add you via <code>/panel</code> or <code>/addchat {uid}</code>."
+                f"╭── {bsc(f'🔒 {BOT_NAME} • AUTHORIZED ONLY')}\n"
+                f"│ ▸ {sc('Your User ID')}: <code>{uid}</code>\n"
+                f"╰── {sc('Ask an admin to authorize you via')} <code>/panel</code>."
             ),
             disable_web_page_preview=True,
         )
         return
     await AddUserToDatabase(client, message)
     msg = (
-        f"<b>📕 {BOT_NAME} — Commands Guide</b>\n\n"
-        f"<b>🎬 Encoding &amp; Media:</b>\n"
-        f"• <code>/dl</code> — Encode replied/attached Telegram video\n"
-        f"• <code>/af</code> — Interactive audio track reorder &amp; encode\n"
-        f"• <code>/ddl [url] | [name]</code> — Encode from Direct Link / GDrive\n"
-        f"• <code>/batch [url/reply]</code> — Batch encode archive or folder\n"
-        f"• <code>/thumb</code> — View, set, or delete custom thumbnail\n\n"
-        f"<b>⚙️ Settings &amp; Monitoring:</b>\n"
-        f"• <code>/settings</code> — Open interactive encoding settings\n"
-        f"• <code>/vset</code> — View full summary of current settings\n"
-        f"• <code>/reset</code> — Reset your settings to defaults\n"
-        f"• <code>/status</code> — Live system &amp; active task status\n"
-        f"• <code>/queue</code> — Browse queued encoding tasks\n"
-        f"• <code>/stats</code> — Detailed server &amp; bot statistics\n\n"
-        f"<b>🛡 Sudo Commands:</b>\n"
-        f"• <code>/speedtest</code> — Server network speedtest\n"
-        f"• <code>/vupload</code> / <code>/dupload</code> / <code>/gupload</code> — Manual uploads\n"
-        f"• <code>/clean</code> — Clean temporary download &amp; encode files\n"
-        f"• <code>/clear</code> — Purge pending queue tasks\n"
-        f"• <code>/logs</code> — Download bot logs\n"
-        f"• <code>/exec</code> / <code>/sh</code> — Execute Python / Shell\n"
-        f"• <code>/update</code> / <code>/restart</code> — Update or restart bot\n\n"
-        f"<b>👑 Owner Commands:</b>\n"
-        f"• <code>/panel</code> — Interactive Admin Control Panel (Channels, Log, Branding)\n"
-        f"• <code>/addchat</code> / <code>/rmchat</code> — Manage authorized chats\n"
-        f"• <code>/addsudo</code> / <code>/rmsudo</code> — Manage sudo users\n\n"
-        f"<b>📢 Channel &amp; Support:</b> <a href='{BOT_URL}'>{BOT_HANDLE}</a>"
+        f"╭── {bsc(f'✦ {BOT_NAME} • COMMANDS GUIDE ✦')}\n"
+        f"│\n"
+        f"│ {bsc('🎬 ENCODING & MEDIA')}\n"
+        f"│ ▸ <code>/dl</code> — {sc('Encode replied/attached video')}\n"
+        f"│ ▸ <code>/af</code> — {sc('Interactive audio reorder & encode')}\n"
+        f"│ ▸ <code>/ddl [url] | [name]</code> — {sc('Encode Direct Link / GDrive')}\n"
+        f"│ ▸ <code>/batch [url/reply]</code> — {sc('Batch encode archive/folder')}\n"
+        f"│ ▸ <code>/thumb</code> — {sc('View, set, or delete thumbnail')}\n"
+        f"│\n"
+        f"│ {bsc('⚙️ SETTINGS & MONITORING')}\n"
+        f"│ ▸ <code>/settings</code> — {sc('Full interactive settings + Backup/Import')}\n"
+        f"│ ▸ <code>/vset</code> — {sc('View full summary of active settings')}\n"
+        f"│ ▸ <code>/reset</code> — {sc('Reset your settings to defaults')}\n"
+        f"│ ▸ <code>/status</code> — {sc('Live telemetry & active tasks')}\n"
+        f"│ ▸ <code>/queue</code> — {sc('Browse queued encoding tasks')}\n"
+        f"│ ▸ <code>/stats</code> — {sc('Detailed server & bot stats')}\n"
+        f"│\n"
+        f"│ {bsc('🛡 ADMIN & OWNER CONTROLS')}\n"
+        f"│ ▸ <code>/panel</code> — {sc('Admin Panel (Channels, Admins, Auth, Broadcast)')}\n"
+        f"│ ▸ <code>/addchat</code> / <code>/rmchat</code> — {sc('Manage auth chats')}\n"
+        f"│ ▸ <code>/addsudo</code> / <code>/rmsudo</code> — {sc('Manage admins')}\n"
+        f"│ ▸ <code>/speedtest</code> • <code>/clean</code> • <code>/clear</code> • <code>/logs</code>\n"
+        f"│ ▸ <code>/vupload</code> • <code>/dupload</code> • <code>/gupload</code>\n"
+        f"│ ▸ <code>/exec</code> • <code>/sh</code> • <code>/update</code> • <code>/restart</code>\n"
+        f"│\n"
+        f"╰── 📢 {bsc('CHANNEL')}: <a href='{BOT_URL}'>{BOT_HANDLE}</a>"
     )
     await message.reply(text=msg, disable_web_page_preview=True, reply_markup=start_but)
 
@@ -147,20 +152,18 @@ async def show_status(_):
     total_users = await db.total_users_count()
 
     text = (
-        f"<b>📊 {BOT_NAME} — System Statistics</b>\n\n"
-        f"<b>⏱ Uptime:</b>\n"
-        f"• <b>Bot:</b> <code>{currentTime}</code>\n"
-        f"• <b>OS:</b> <code>{osUptime}</code>\n\n"
-        f"<b>🖥 CPU:</b> <code>{cpuUsage}%</code> [{_bar(cpuUsage)}]\n"
-        f"• <b>Cores:</b> <code>{p_core}</code> Physical / <code>{t_core}</code> Logical\n\n"
-        f"<b>🧠 RAM:</b> <code>{memory.percent}%</code> [{_bar(memory.percent)}]\n"
-        f"• <b>Used:</b> <code>{mem_u}</code> / <code>{mem_t}</code> (Free: <code>{mem_a}</code>)\n"
-        f"• <b>Swap Used:</b> <code>{swap.percent}%</code>\n\n"
-        f"<b>💾 Disk:</b> <code>{disk_stat.percent}%</code> [{_bar(disk_stat.percent)}]\n"
-        f"• <b>Used:</b> <code>{used}</code> / <code>{total}</code> (Free: <code>{free}</code>)\n\n"
-        f"<b>🌐 Network:</b> ⬆ <code>{sent}</code> | ⬇ <code>{recv}</code>\n"
-        f"<b>👥 Total Users:</b> <code>{total_users}</code>\n\n"
-        f"<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>"
+        f"╭── {bsc(f'✦ {BOT_NAME} • SYSTEM STATISTICS ✦')}\n"
+        f"│\n"
+        f"│ ▸ {bsc('⏱ Uptime')}: {sc('Bot')} <code>{currentTime}</code>  •  {sc('OS')} <code>{osUptime}</code>\n"
+        f"│ ▸ {bsc('🖥 CPU')}: <code>{cpuUsage}%</code> [{_bar(cpuUsage)}] (<code>{p_core}P/{t_core}L</code>)\n"
+        f"│ ▸ {bsc('🧠 RAM')}: <code>{memory.percent}%</code> [{_bar(memory.percent)}] (<code>{mem_u}</code> / <code>{mem_t}</code>)\n"
+        f"│    └ {sc('Free')}: <code>{mem_a}</code>  •  {sc('Swap')}: <code>{swap.percent}%</code>\n"
+        f"│ ▸ {bsc('💾 Disk')}: <code>{disk_stat.percent}%</code> [{_bar(disk_stat.percent)}] (<code>{used}</code> / <code>{total}</code>)\n"
+        f"│    └ {sc('Free')}: <code>{free}</code>\n"
+        f"│ ▸ {bsc('🌐 Network')}: ⬆ <code>{sent}</code>  |  ⬇ <code>{recv}</code>\n"
+        f"│ ▸ {bsc('👥 Users')}: <code>{total_users}</code>\n"
+        f"│\n"
+        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
     )
     return text
 
@@ -192,7 +195,7 @@ async def delete_files(_, message):
     if not c:
         return
     delete_downloads()
-    await message.reply_text("<b>🧹 Cleaned all temporary download &amp; encode files!</b>")
+    await message.reply_text(f"🧹 {bsc('CLEANED ALL TEMPORARY DOWNLOAD & ENCODE FILES!')}")
 
 
 @app.on_message(filters.command("restart"))
@@ -201,7 +204,7 @@ async def restart_message(client, message):
     if not c:
         return
     await AddUserToDatabase(client, message)
-    await message.reply_text(f"<b>🔄 Restarting {BOT_NAME} Bot...</b>")
+    await message.reply_text(f"🔄 {bsc(f'RESTARTING {BOT_NAME} BOT...')}")
     osexecl(executable, executable, "-m", "VideoEncoder")
 
 
@@ -213,14 +216,14 @@ async def update_message(client, message):
     await AddUserToDatabase(client, message)
     if not (getenv("UPSTREAM_REPO") or "").strip():
         await message.reply_text(
-            "<b>⚠️ UPSTREAM_REPO is not configured.</b>\n"
-            "Set <code>UPSTREAM_REPO</code> in your environment or use <code>/restart</code>."
+            f"⚠️ {bsc('UPSTREAM_REPO IS NOT CONFIGURED.')}\n"
+            f"{sc('Set')} <code>UPSTREAM_REPO</code> {sc('or use')} <code>/restart</code>."
         )
         return
-    reply = await message.reply_text("<b>📶 Fetching latest updates...</b>")
+    reply = await message.reply_text(f"📶 {bsc('FETCHING LATEST UPDATES...')}")
     res = srun([executable, "update.py"])
     if res.returncode == 0:
-        await reply.edit_text(f"<b>✅ {BOT_NAME} updated! Restarting...</b>")
+        await reply.edit_text(f"✅ {bsc(f'{BOT_NAME} UPDATED! RESTARTING...')}")
         osexecl(executable, executable, "-m", "VideoEncoder")
     else:
-        await reply.edit_text("<b>❌ Update failed! Check logs for details.</b>")
+        await reply.edit_text(f"❌ {bsc('UPDATE FAILED! CHECK LOGS FOR DETAILS.')}")

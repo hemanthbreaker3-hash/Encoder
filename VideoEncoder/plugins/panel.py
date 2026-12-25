@@ -29,6 +29,7 @@ from .. import (
 )
 from ..utils.database.access_db import db
 from ..utils.helper import delete_downloads
+from ..utils.ui_style import btn
 
 # Pending admin input state keyed by (chat_id, user_id) so /panel works in BOTH DMs and Groups
 _panel_input_state = {}
@@ -119,23 +120,23 @@ async def _render_main_panel():
     buttons = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📢 Channels & Log", callback_data="panel:channels:0"),
-                InlineKeyboardButton("🛡 Admins Manager", callback_data="panel:admins:0"),
+                btn("📢 Channels & Log", callback_data="panel:channels:0"),
+                btn("🛡 Admins Manager", callback_data="panel:admins:0"),
             ],
             [
-                InlineKeyboardButton("💬 Auth Chats", callback_data="panel:auths:0"),
-                InlineKeyboardButton("🏷 Branding & WM", callback_data="panel:branding"),
+                btn("💬 Auth Chats", callback_data="panel:auths:0"),
+                btn("🏷 Branding & WM", callback_data="panel:branding"),
             ],
             [
-                InlineKeyboardButton(
+                btn(
                     f"🌐 Public: {'✅ ON' if public_mode else '❌ OFF'}",
                     callback_data="panel:toggle_public",
                 ),
-                InlineKeyboardButton("🛠 Bot Controls", callback_data="panel:ops"),
+                btn("🛠 Bot Controls", callback_data="panel:ops"),
             ],
             [
-                InlineKeyboardButton("🔄 Refresh", callback_data="panel:main"),
-                InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
+                btn("🔄 Refresh", callback_data="panel:main"),
+                btn("❌ Close", callback_data="closeMeh"),
             ],
         ]
     )
@@ -168,15 +169,15 @@ async def _render_channels_panel(page: int = 0):
 
     rows = [
         [
-            InlineKeyboardButton("➕ Add Channel", callback_data="panel:add_ch"),
-            InlineKeyboardButton("➖ Remove by ID", callback_data="panel:rm_ch"),
+            btn("➕ Add Channel", callback_data="panel:add_ch"),
+            btn("➖ Remove by ID", callback_data="panel:rm_ch"),
         ],
         [
-            InlineKeyboardButton("📝 Set Log Channel", callback_data="panel:set_log"),
-            InlineKeyboardButton("🗑 Clear Log", callback_data="panel:clr_log"),
+            btn("📝 Set Log Channel", callback_data="panel:set_log"),
+            btn("🗑 Clear Log", callback_data="panel:clr_log"),
         ],
         [
-            InlineKeyboardButton(
+            btn(
                 f"📤 Auto-Post: {'✅ ON' if auto_fwd else '❌ OFF'}",
                 callback_data=f"panel:toggle_fwd:{page}",
             )
@@ -188,7 +189,7 @@ async def _render_channels_panel(page: int = 0):
     for ch in chunk:
         cid = ch.get("id")
         label = str(ch.get("title") or cid)[:18]
-        del_row.append(InlineKeyboardButton(f"🗑 {label}", callback_data=f"panel:del_ch:{cid}:{page}"))
+        del_row.append(btn(f"🗑 {label}", callback_data=f"panel:del_ch:{cid}:{page}"))
         if len(del_row) == 2:
             rows.append(del_row)
             del_row = []
@@ -198,16 +199,16 @@ async def _render_channels_panel(page: int = 0):
     if total_pages > 1:
         nav = []
         if page > 0:
-            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"panel:channels:{page - 1}"))
-        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
+            nav.append(btn("◀️ Prev", callback_data=f"panel:channels:{page - 1}"))
+        nav.append(btn(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
         if page < total_pages - 1:
-            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"panel:channels:{page + 1}"))
+            nav.append(btn("Next ▶️", callback_data=f"panel:channels:{page + 1}"))
         rows.append(nav)
 
     rows.append(
         [
-            InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
-            InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
+            btn("⬅️ Back", callback_data="panel:main"),
+            btn("❌ Close", callback_data="closeMeh"),
         ]
     )
     return text, InlineKeyboardMarkup(rows)
@@ -235,15 +236,15 @@ async def _render_admins_panel(page: int = 0):
 
     rows = [
         [
-            InlineKeyboardButton("➕ Add Admin(s)", callback_data="panel:add_sudo"),
-            InlineKeyboardButton("➖ Remove by ID", callback_data="panel:rm_sudo"),
+            btn("➕ Add Admin(s)", callback_data="panel:add_sudo"),
+            btn("➖ Remove by ID", callback_data="panel:rm_sudo"),
         ],
     ]
 
     # One-click delete buttons for DB admins on current page (2 per row)
     del_row = []
     for uid in chunk:
-        del_row.append(InlineKeyboardButton(f"🗑 {uid}", callback_data=f"panel:del_sudo:{uid}:{page}"))
+        del_row.append(btn(f"🗑 {uid}", callback_data=f"panel:del_sudo:{uid}:{page}"))
         if len(del_row) == 2:
             rows.append(del_row)
             del_row = []
@@ -253,19 +254,19 @@ async def _render_admins_panel(page: int = 0):
     if total_pages > 1:
         nav = []
         if page > 0:
-            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"panel:admins:{page - 1}"))
-        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
+            nav.append(btn("◀️ Prev", callback_data=f"panel:admins:{page - 1}"))
+        nav.append(btn(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
         if page < total_pages - 1:
-            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"panel:admins:{page + 1}"))
+            nav.append(btn("Next ▶️", callback_data=f"panel:admins:{page + 1}"))
         rows.append(nav)
 
     if db_sudo:
-        rows.append([InlineKeyboardButton("🔥 Clear All DB Admins", callback_data="panel:clear_all_sudo")])
+        rows.append([btn("🔥 Clear All DB Admins", callback_data="panel:clear_all_sudo")])
 
     rows.append(
         [
-            InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
-            InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
+            btn("⬅️ Back", callback_data="panel:main"),
+            btn("❌ Close", callback_data="closeMeh"),
         ]
     )
     return text, InlineKeyboardMarkup(rows)
@@ -294,12 +295,12 @@ async def _render_auths_panel(page: int = 0):
 
     rows = [
         [
-            InlineKeyboardButton("➕ Add Auth Chat(s)", callback_data="panel:add_auth"),
-            InlineKeyboardButton("➖ Remove by ID", callback_data="panel:rm_auth"),
+            btn("➕ Add Auth Chat(s)", callback_data="panel:add_auth"),
+            btn("➖ Remove by ID", callback_data="panel:rm_auth"),
         ],
         [
-            InlineKeyboardButton("📌 Authorize This Chat", callback_data="panel:auth_this_chat"),
-            InlineKeyboardButton(
+            btn("📌 Authorize This Chat", callback_data="panel:auth_this_chat"),
+            btn(
                 f"🌐 Public: {'✅ ON' if public_mode else '❌ OFF'}",
                 callback_data=f"panel:toggle_public_auth:{page}",
             ),
@@ -309,7 +310,7 @@ async def _render_auths_panel(page: int = 0):
     # One-click delete buttons for DB auth chats on current page (2 per row)
     del_row = []
     for cid in chunk:
-        del_row.append(InlineKeyboardButton(f"🗑 {cid}", callback_data=f"panel:del_auth:{cid}:{page}"))
+        del_row.append(btn(f"🗑 {cid}", callback_data=f"panel:del_auth:{cid}:{page}"))
         if len(del_row) == 2:
             rows.append(del_row)
             del_row = []
@@ -319,19 +320,19 @@ async def _render_auths_panel(page: int = 0):
     if total_pages > 1:
         nav = []
         if page > 0:
-            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"panel:auths:{page - 1}"))
-        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
+            nav.append(btn("◀️ Prev", callback_data=f"panel:auths:{page - 1}"))
+        nav.append(btn(f"{page + 1}/{total_pages}", callback_data="panel:noop"))
         if page < total_pages - 1:
-            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"panel:auths:{page + 1}"))
+            nav.append(btn("Next ▶️", callback_data=f"panel:auths:{page + 1}"))
         rows.append(nav)
 
     if db_auth:
-        rows.append([InlineKeyboardButton("🔥 Clear All DB Auth Chats", callback_data="panel:clear_all_auth")])
+        rows.append([btn("🔥 Clear All DB Auth Chats", callback_data="panel:clear_all_auth")])
 
     rows.append(
         [
-            InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
-            InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
+            btn("⬅️ Back", callback_data="panel:main"),
+            btn("❌ Close", callback_data="closeMeh"),
         ]
     )
     return text, InlineKeyboardMarkup(rows)
@@ -351,13 +352,13 @@ async def _render_branding_panel():
     buttons = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✏️ Edit Metadata", callback_data="panel:edit_meta"),
-                InlineKeyboardButton("💧 Edit Watermark", callback_data="panel:edit_wm"),
+                btn("✏️ Edit Metadata", callback_data="panel:edit_meta"),
+                btn("💧 Edit Watermark", callback_data="panel:edit_wm"),
             ],
-            [InlineKeyboardButton("♻️ Reset to ALONEKINGSTAR Defaults", callback_data="panel:reset_brand")],
+            [btn("♻️ Reset to ALONEKINGSTAR Defaults", callback_data="panel:reset_brand")],
             [
-                InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
-                InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
+                btn("⬅️ Back", callback_data="panel:main"),
+                btn("❌ Close", callback_data="closeMeh"),
             ],
         ]
     )
@@ -376,19 +377,19 @@ async def _render_ops_panel():
     buttons = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📣 Broadcast", callback_data="panel:broadcast"),
-                InlineKeyboardButton("📜 Send Logs", callback_data="panel:logs"),
+                btn("📣 Broadcast", callback_data="panel:broadcast"),
+                btn("📜 Send Logs", callback_data="panel:logs"),
             ],
             [
-                InlineKeyboardButton("🧹 Clean Temp Files", callback_data="panel:clean"),
-                InlineKeyboardButton("🗑 Purge Queue", callback_data="panel:purge_q"),
+                btn("🧹 Clean Temp Files", callback_data="panel:clean"),
+                btn("🗑 Purge Queue", callback_data="panel:purge_q"),
             ],
             [
-                InlineKeyboardButton("🔄 Restart Bot", callback_data="panel:restart"),
+                btn("🔄 Restart Bot", callback_data="panel:restart"),
             ],
             [
-                InlineKeyboardButton("⬅️ Back", callback_data="panel:main"),
-                InlineKeyboardButton("❌ Close", callback_data="closeMeh"),
+                btn("⬅️ Back", callback_data="panel:main"),
+                btn("❌ Close", callback_data="closeMeh"),
             ],
         ]
     )
@@ -645,7 +646,7 @@ async def panel_callbacks(client, cb: CallbackQuery):
             await cb.message.edit_text(
                 prompts[action] + f"\n\n<i>Send your reply within {_INPUT_TIMEOUT} seconds, or click Cancel below.</i>",
                 reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("❌ Cancel", callback_data="panel:cancel_input")]]
+                    [[btn("❌ Cancel", callback_data="panel:cancel_input")]]
                 ),
             )
             await cb.answer()

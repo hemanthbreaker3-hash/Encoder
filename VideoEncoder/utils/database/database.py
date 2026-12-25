@@ -69,6 +69,9 @@ class Database:
             thumbnail=None,
             motion_watermark=False,
             motion_opacity="50",
+            user_metadata=None,
+            user_watermark=None,
+            user_caption=None,
         )
 
     async def add_user(self, id):
@@ -424,3 +427,76 @@ class Database:
         await self.col2.update_one(
             {"id": "panel_config"}, {"$set": {"custom_watermark": val}}, upsert=True
         )
+
+    # Per-User Manual Metadata, Watermark & Caption
+    async def set_user_metadata(self, id, text):
+        val = str(text).strip() if text else None
+        await self.col.update_one({"id": int(id)}, {"$set": {"user_metadata": val}}, upsert=True)
+
+    async def get_user_metadata(self, id):
+        user = await self._get_user(id)
+        return user.get("user_metadata", None)
+
+    async def set_user_watermark(self, id, text):
+        val = str(text).strip() if text else None
+        await self.col.update_one({"id": int(id)}, {"$set": {"user_watermark": val}}, upsert=True)
+
+    async def get_user_watermark(self, id):
+        user = await self._get_user(id)
+        return user.get("user_watermark", None)
+
+    async def set_user_caption(self, id, text):
+        val = str(text).strip() if text else None
+        await self.col.update_one({"id": int(id)}, {"$set": {"user_caption": val}}, upsert=True)
+
+    async def get_user_caption(self, id):
+        user = await self._get_user(id)
+        return user.get("user_caption", None)
+
+    # Full Per-User Settings Backup & Import
+    BACKUP_FIELDS = (
+        "extensions", "hevc", "aspect", "cabac", "reframe", "tune", "frame",
+        "audio", "sample", "bitrate", "bits", "channels", "drive", "preset",
+        "metadata", "hardsub", "watermark", "subtitles", "resolution",
+        "upload_as_doc", "crf", "resize", "thumbnail", "motion_watermark",
+        "motion_opacity", "user_metadata", "user_watermark", "user_caption",
+    )
+
+    async def export_user_settings(self, id) -> dict:
+        user = await self._get_user(id)
+        defaults = self.new_user(id)
+        settings_payload = {}
+        for field in self.BACKUP_FIELDS:
+            settings_payload[field] = user.get(field, defaults.get(field))
+        return {
+            "brand": "ALONEKINGSTAR",
+            "version": 1,
+            "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
+            "settings": settings_payload,
+        }
+
+    async def import_user_settings(self, id, payload: dict) -> int:
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid backup format: root must be a JSON object.")
+        raw_settings = payload.get("settings", payload)
+        if not isinstance(raw_settings, dict):
+            raise ValueError("Invalid backup format: 'settings' must be a JSON object.")
+
+        defaults = self.new_user(id)
+        updates = {}
+        for field in self.BACKUP_FIELDS:
+            if field in raw_settings:
+                val = raw_settings[field]
+                if field == "crf":
+                    try:
+                        val = max(0, min(51, int(val)))
+                    except Exception:
+                        val = defaults["crf"]
+                updates[field] = val
+
+        if not updates:
+            raise ValueError("No valid settings fields found in backup file.")
+
+        await self._get_user(id)
+        await self.col.update_one({"id": int(id)}, {"$set": updates}, upsert=True)
+        return len(updates)

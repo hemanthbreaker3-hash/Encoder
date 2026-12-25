@@ -211,7 +211,7 @@ async def encode(filepath, message, msg, audio_map=None):
             m_opacity = await db.get_motion_opacity(user_id)
             alpha = {"50": "80", "75": "40", "100": "00"}.get(m_opacity, "80")
 
-            motion_text = (await db.get_custom_watermark()) or f"{BOT_NAME} ({BOT_HANDLE})"
+            motion_text = (await db.get_user_watermark(user_id)) or (await db.get_custom_watermark()) or f"{BOT_NAME} ({BOT_HANDLE})"
             ass_file = "VideoEncoder/utils/extras/watermark.ass"
             if os.path.exists(ass_file):
                 with open(ass_file, "r", encoding="utf-8") as f:
@@ -245,7 +245,7 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
 
     # Metadata Watermark (ALONEKINGSTAR)
     if await db.get_metadata_w(user_id):
-        meta_val = (await db.get_custom_metadata()) or f"{BOT_NAME} ({BOT_HANDLE})"
+        meta_val = (await db.get_user_metadata(user_id)) or (await db.get_custom_metadata()) or f"{BOT_NAME} ({BOT_HANDLE})"
         cmd_args.extend(
             [
                 "-metadata", f"title={meta_val}",

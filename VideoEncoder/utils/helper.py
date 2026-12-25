@@ -19,13 +19,14 @@ from .. import (
 from .database.access_db import db
 from .display_progress import progress_for_url
 from .encoding import encode, extract_subs
+from .ui_style import btn
 from .uploads import upload_worker
 
 output = InlineKeyboardMarkup(
     [
         [
-            InlineKeyboardButton(f"⚡ {BOT_NAME}", url=BOT_URL),
-            InlineKeyboardButton("📢 Updates", url=BOT_URL),
+            btn(f"⚡ {BOT_NAME}", url=BOT_URL),
+            btn("📢 Updates", url=BOT_URL),
         ]
     ]
 )
@@ -33,12 +34,12 @@ output = InlineKeyboardMarkup(
 start_but = InlineKeyboardMarkup(
     [
         [
-            InlineKeyboardButton("📊 Stats", callback_data="stats"),
-            InlineKeyboardButton("⚙️ Settings", callback_data="OpenSettings"),
+            btn("📊 Stats", callback_data="stats"),
+            btn("⚙️ Settings", callback_data="OpenSettings"),
         ],
         [
-            InlineKeyboardButton(f"⚡ {BOT_NAME}", url=BOT_URL),
-            InlineKeyboardButton("📢 Channel", url=BOT_URL),
+            btn(f"⚡ {BOT_NAME}", url=BOT_URL),
+            btn("📢 Channel", url=BOT_URL),
         ],
     ]
 )

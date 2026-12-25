@@ -1,11 +1,12 @@
+import html
 import os
 import time
 
 from pyrogram import enums
 
-from ... import LOGGER, app, download_dir, log
+from ... import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, log
 from ..database.access_db import db
-from ..display_progress import progress_for_pyrogram
+from ..display_progress import TimeFormatter, humanbytes, progress_for_pyrogram
 from ..encoding import get_duration, get_thumbnail, get_width_height
 
 
@@ -34,12 +35,49 @@ async def _get_target_channels():
     return targets
 
 
+async def _build_upload_caption(user_id: int, new_file: str, filename: str, duration: int, width: int, height: int):
+    """Build upload caption using user's custom template if set, else raw filename."""
+    try:
+        tpl = await db.get_user_caption(user_id)
+    except Exception:
+        tpl = None
+
+    if not tpl:
+        return filename, enums.ParseMode.DISABLED
+
+    try:
+        size_str = humanbytes(os.path.getsize(new_file)) if os.path.isfile(new_file) else "0 B"
+    except OSError:
+        size_str = "0 B"
+
+    dur_str = TimeFormatter(duration) if duration else "0s"
+    res_str = f"{width}x{height}" if width and height else "Source"
+    try:
+        codec_str = "H.265 (HEVC)" if (await db.get_hevc(user_id)) else "H.264 (AVC)"
+    except Exception:
+        codec_str = "H.264"
+
+    safe_map = {
+        "filename": html.escape(filename),
+        "size": size_str,
+        "duration": dur_str,
+        "resolution": res_str,
+        "codec": codec_str,
+        "brand": f"{BOT_NAME} ({BOT_HANDLE})",
+    }
+    caption = tpl
+    for k, v in safe_map.items():
+        caption = caption.replace("{" + k + "}", str(v))
+    return caption[:1024], enums.ParseMode.HTML
+
+
 async def upload_to_tg(new_file, message, msg):
     c_time = time.time()
     filename = os.path.basename(new_file)
     duration = get_duration(new_file) or 0
+    user_id = message.from_user.id
 
-    custom_thumb = await db.get_thumbnail(message.from_user.id)
+    custom_thumb = await db.get_thumbnail(user_id)
     thumb = None
     if custom_thumb:
         try:
@@ -55,12 +93,13 @@ async def upload_to_tg(new_file, message, msg):
         thumb = get_thumbnail(new_file, download_dir, duration / 4 if duration > 0 else 0)
 
     width, height = get_width_height(new_file)
+    caption, parse_mode = await _build_upload_caption(user_id, new_file, filename, duration, width, height)
 
-    if await db.get_upload_as_doc(message.from_user.id) is True:
-        link = await upload_doc(message, msg, c_time, filename, new_file, thumb=thumb)
+    if await db.get_upload_as_doc(user_id) is True:
+        link = await upload_doc(message, msg, c_time, caption, new_file, thumb=thumb, parse_mode=parse_mode)
     else:
         link = await upload_video(
-            message, msg, new_file, filename, c_time, thumb, duration, width, height
+            message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=parse_mode
         )
 
     if thumb and os.path.isfile(thumb):
@@ -72,12 +111,14 @@ async def upload_to_tg(new_file, message, msg):
     return link
 
 
-async def upload_video(message, msg, new_file, filename, c_time, thumb, duration, width, height):
+async def upload_video(
+    message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=enums.ParseMode.DISABLED
+):
     resp = await message.reply_video(
         new_file,
         supports_streaming=True,
-        parse_mode=enums.ParseMode.DISABLED,
-        caption=filename,
+        parse_mode=parse_mode,
+        caption=caption,
         thumb=thumb,
         duration=duration,
         width=width,
@@ -94,11 +135,11 @@ async def upload_video(message, msg, new_file, filename, c_time, thumb, duration
                     chat_id,
                     resp.video.file_id,
                     thumb=thumb,
-                    caption=filename,
+                    caption=caption,
                     duration=duration,
                     width=width,
                     height=height,
-                    parse_mode=enums.ParseMode.DISABLED,
+                    parse_mode=parse_mode,
                 )
             except Exception as e:
                 LOGGER.warning(f"Could not post uploaded video to channel {chat_id}: {e}")
@@ -106,12 +147,12 @@ async def upload_video(message, msg, new_file, filename, c_time, thumb, duration
     return resp.link if resp else None
 
 
-async def upload_doc(message, msg, c_time, filename, new_file, thumb=None):
+async def upload_doc(message, msg, c_time, caption, new_file, thumb=None, parse_mode=enums.ParseMode.DISABLED):
     resp = await message.reply_document(
         new_file,
         thumb=thumb,
-        caption=filename,
-        parse_mode=enums.ParseMode.DISABLED,
+        caption=caption,
+        parse_mode=parse_mode,
         progress=progress_for_pyrogram,
         progress_args=("📤 Uploading Document...", msg, c_time),
     )
@@ -123,8 +164,9 @@ async def upload_doc(message, msg, c_time, filename, new_file, thumb=None):
                 await app.send_document(
                     chat_id,
                     resp.document.file_id,
-                    caption=filename,
-                    parse_mode=enums.ParseMode.DISABLED,
+                    thumb=thumb,
+                    caption=caption,
+                    parse_mode=parse_mode,
                 )
             except Exception as e:
                 LOGGER.warning(f"Could not post uploaded document to channel {chat_id}: {e}")
