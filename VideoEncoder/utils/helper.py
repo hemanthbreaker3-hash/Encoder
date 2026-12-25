@@ -62,6 +62,10 @@ _BROWSER_HEADERS = {
     "Connection": "keep-alive",
 }
 
+_ARIA2_LINE_RE = re.compile(
+    r"\[#[0-9a-fA-F]+\s+([0-9.]+[A-Za-z]*)/([0-9.]+[A-Za-z]*)\((\d+)%\)\s+CN:(\d+)\s+DL:([0-9.]+[A-Za-z]*)(?:\s+ETA:([^\]]+))?\]"
+)
+
 
 async def check_chat(message, chat):
     """Authorize user or chat."""
@@ -118,7 +122,7 @@ def _extract_cd_filename(content_disposition: str):
     return None
 
 
-async def _edit_dl_progress(msg, downloaded: int, total: int, start_time: float, engine: str = "HTTPX"):
+async def _edit_dl_progress(msg, downloaded: int, total: int, start_time: float, engine: str = "ARIA2C"):
     elapsed = max(0.001, time.time() - start_time)
     speed = downloaded / elapsed
     if total > 0:
@@ -152,6 +156,178 @@ async def _edit_dl_progress(msg, downloaded: int, total: int, start_time: float,
         await msg.edit_text(text)
     except Exception:
         pass
+
+
+async def _aria2c_download(url: str, filepath: str, msg) -> str:
+    """High-speed 16-connection aria2c direct download engine with live progress parsing."""
+    out_dir = os.path.dirname(os.path.abspath(filepath))
+    out_name = os.path.basename(filepath)
+    os.makedirs(out_dir, exist_ok=True)
+    aria2_ctrl = filepath + ".aria2"
+
+    cmd = [
+        "aria2c",
+        "-x", "16",
+        "-s", "16",
+        "-k", "1M",
+        "--file-allocation=none",
+        "--continue=true",
+        "--max-tries=5",
+        "--retry-wait=3",
+        "--connect-timeout=30",
+        "--timeout=120",
+        "--max-file-not-found=3",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--check-certificate=false",
+        "--summary-interval=2",
+        "--console-log-level=warn",
+        f"--user-agent={_BROWSER_HEADERS['User-Agent']}",
+        "-d", out_dir,
+        "-o", out_name,
+        url,
+    ]
+
+    start_time = time.time()
+    last_edit = 0.0
+    err_lines = []
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+
+    while True:
+        raw_line = await proc.stdout.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+
+        m = _ARIA2_LINE_RE.search(line)
+        if m:
+            done_s, total_s, pct_s, cn_s, speed_s, eta_s = m.groups()
+            pct = float(pct_s)
+            eta_str = (eta_s or "Calculating...").strip()
+            speed_str = f"{speed_s}/s" if not speed_s.endswith("/s") else speed_s
+            elapsed = TimeFormatter(time.time() - start_time)
+            update_task(
+                stage="Downloading (ARIA2C)",
+                percent=pct,
+                speed=speed_str,
+                processed=done_s,
+                total=total_s,
+                elapsed=elapsed,
+                eta=eta_str,
+            )
+            now = time.time()
+            if now - last_edit >= 4.0:
+                last_edit = now
+                filled = max(0, min(10, math.floor(pct / 10)))
+                bar = "█" * filled + "░" * (10 - filled)
+                text = (
+                    f"╭── {bsc(f'⚡ {BOT_NAME} • FAST DOWNLOAD (ARIA2C)')}\n"
+                    f"│ [{bar}] <code>{pct:.1f}%</code>\n"
+                    f"│ ▸ {sc('Done')}: <code>{done_s}</code> / <code>{total_s}</code>  •  {sc('Conns')}: <code>{cn_s}</code>\n"
+                    f"│ ▸ {sc('Speed')}: <code>{speed_str}</code>  •  {sc('ETA')}: <code>{eta_str}</code>\n"
+                    f"│ ▸ {sc('Engine')}: <code>ARIA2C 16x</code>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                )
+                try:
+                    await msg.edit_text(text)
+                except Exception:
+                    pass
+        elif "ERROR" in line or "Exception" in line or "status=" in line:
+            err_lines.append(line)
+
+    await proc.wait()
+
+    if os.path.isfile(aria2_ctrl):
+        try:
+            os.remove(aria2_ctrl)
+        except OSError:
+            pass
+
+    if proc.returncode != 0 or not os.path.isfile(filepath) or os.path.getsize(filepath) == 0:
+        err_msg = " | ".join(err_lines[-2:]) if err_lines else f"aria2c exit {proc.returncode}"
+        raise RuntimeError(err_msg)
+
+    return filepath
+
+
+async def _httpx_download(url: str, filepath: str, msg) -> str:
+    """Async streaming httpx fallback with Range resume retries."""
+    os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
+    max_retries = 4
+    timeout = httpx.Timeout(connect=30.0, read=120.0, write=60.0, pool=30.0)
+    downloaded = 0
+    total_size = 0
+    start_time = time.time()
+    last_edit = 0.0
+    last_error = None
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            headers = dict(_BROWSER_HEADERS)
+            file_mode = "wb"
+            if downloaded > 0 and os.path.isfile(filepath):
+                headers["Range"] = f"bytes={downloaded}-"
+                file_mode = "ab"
+            else:
+                downloaded = 0
+
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=timeout,
+                verify=False,
+                http2=False,
+            ) as client:
+                async with client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code == 416 and downloaded > 0 and os.path.isfile(filepath):
+                        return filepath
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"HTTP {resp.status_code} {resp.reason_phrase}")
+
+                    if resp.status_code == 200 and downloaded > 0:
+                        downloaded = 0
+                        file_mode = "wb"
+
+                    cl = resp.headers.get("content-length")
+                    if cl and cl.isdigit():
+                        total_size = downloaded + int(cl) if resp.status_code == 206 else int(cl)
+
+                    if attempt == 1 and downloaded == 0:
+                        cd_name = _extract_cd_filename(resp.headers.get("content-disposition", ""))
+                        if cd_name and not os.path.splitext(filepath)[1]:
+                            safe_cd = re.sub(r'[\\/*?:"<>|]', "_", cd_name)
+                            filepath = os.path.join(os.path.dirname(filepath), safe_cd)
+
+                    with open(filepath, file_mode) as fp:
+                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 512):
+                            if not chunk:
+                                continue
+                            fp.write(chunk)
+                            downloaded += len(chunk)
+                            now = time.time()
+                            if now - last_edit >= 4.0:
+                                last_edit = now
+                                await _edit_dl_progress(msg, downloaded, total_size, start_time, engine="HTTPX")
+
+            if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
+                if total_size > 0 and downloaded < total_size:
+                    raise RuntimeError(f"Incomplete download ({downloaded}/{total_size} bytes)")
+                return filepath
+            raise RuntimeError("Downloaded file is empty (0 bytes)")
+
+        except Exception as e:
+            last_error = e
+            LOGGER.warning(f"HTTPX download attempt {attempt}/{max_retries} failed: {e}")
+            if attempt < max_retries:
+                await asyncio.sleep(min(8, attempt * 2))
+
+    raise RuntimeError(str(last_error))
 
 
 async def _curl_fallback_download(url: str, filepath: str, msg) -> str:
@@ -201,86 +377,32 @@ async def _curl_fallback_download(url: str, filepath: str, msg) -> str:
 
 async def handle_url(url: str, filepath: str, msg) -> str:
     """
-    Download a direct URL reliably using async streaming httpx with generous timeouts,
-    Range resume retries, and automatic curl fallback (replaces timeout-prone pySmartDL).
+    Fast direct URL downloader:
+      1. Primary engine: aria2c (16 connections/splits, instant allocation, auto-resume)
+      2. Fallback #1: async streaming httpx with Range resume
+      3. Fallback #2: curl with retries and resume
     """
     os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
-    max_retries = 5
-    timeout = httpx.Timeout(connect=30.0, read=120.0, write=60.0, pool=30.0)
-    downloaded = 0
-    total_size = 0
-    start_time = time.time()
-    last_edit = 0.0
-    last_error = None
+    errors = []
 
-    for attempt in range(1, max_retries + 1):
+    if shutil.which("aria2c"):
         try:
-            headers = dict(_BROWSER_HEADERS)
-            file_mode = "wb"
-            if downloaded > 0 and os.path.isfile(filepath):
-                headers["Range"] = f"bytes={downloaded}-"
-                file_mode = "ab"
-            else:
-                downloaded = 0
-
-            async with httpx.AsyncClient(
-                follow_redirects=True,
-                timeout=timeout,
-                verify=False,
-                http2=False,
-            ) as client:
-                async with client.stream("GET", url, headers=headers) as resp:
-                    if resp.status_code == 416 and downloaded > 0 and os.path.isfile(filepath):
-                        # Already complete
-                        return filepath
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"HTTP {resp.status_code} {resp.reason_phrase}")
-
-                    # If server ignored Range and returned 200, restart file cleanly
-                    if resp.status_code == 200 and downloaded > 0:
-                        downloaded = 0
-                        file_mode = "wb"
-
-                    cl = resp.headers.get("content-length")
-                    if cl and cl.isdigit():
-                        total_size = downloaded + int(cl) if resp.status_code == 206 else int(cl)
-
-                    # Adopt Content-Disposition filename when original path has no extension
-                    if attempt == 1 and downloaded == 0:
-                        cd_name = _extract_cd_filename(resp.headers.get("content-disposition", ""))
-                        if cd_name and not os.path.splitext(filepath)[1]:
-                            safe_cd = re.sub(r'[\\/*?:"<>|]', "_", cd_name)
-                            filepath = os.path.join(os.path.dirname(filepath), safe_cd)
-
-                    with open(filepath, file_mode) as fp:
-                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 512):
-                            if not chunk:
-                                continue
-                            fp.write(chunk)
-                            downloaded += len(chunk)
-                            now = time.time()
-                            if now - last_edit >= 4.0:
-                                last_edit = now
-                                await _edit_dl_progress(msg, downloaded, total_size, start_time, engine="HTTPX")
-
-            if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
-                if total_size > 0 and downloaded < total_size:
-                    raise RuntimeError(f"Incomplete download ({downloaded}/{total_size} bytes)")
-                return filepath
-            raise RuntimeError("Downloaded file is empty (0 bytes)")
-
+            return await _aria2c_download(url, filepath, msg)
         except Exception as e:
-            last_error = e
-            LOGGER.warning(f"URL download attempt {attempt}/{max_retries} failed: {e}")
-            if attempt < max_retries:
-                await asyncio.sleep(min(10, attempt * 2))
+            LOGGER.warning(f"aria2c failed ({e}); falling back to httpx...")
+            errors.append(f"aria2c: {e}")
 
-    # Final fallback: curl with resume & retries
-    LOGGER.warning(f"httpx failed after {max_retries} attempts ({last_error}); falling back to curl...")
+    try:
+        return await _httpx_download(url, filepath, msg)
+    except Exception as e:
+        LOGGER.warning(f"httpx failed ({e}); falling back to curl...")
+        errors.append(f"httpx: {e}")
+
     try:
         return await _curl_fallback_download(url, filepath, msg)
-    except Exception as curl_err:
-        raise RuntimeError(f"Download failed after retries: {last_error} | {curl_err}")
+    except Exception as e:
+        errors.append(f"curl: {e}")
+        raise RuntimeError("Download failed: " + " | ".join(errors))
 
 
 async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", qualities=None, custom_name=None):

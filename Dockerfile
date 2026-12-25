@@ -15,7 +15,7 @@ WORKDIR /app
 
 # Install system packages + C/Rust build toolchain for cbcrypto & cbgram
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates ffmpeg git wget curl pv jq python3-dev \
+    ca-certificates ffmpeg git wget curl aria2 pv jq python3-dev \
     build-essential pkg-config libssl-dev \
     mediainfo libsm6 libxext6 libglib2.0-0 libgl1 \
     libfontconfig1 libxrender1 \
