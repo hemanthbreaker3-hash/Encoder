@@ -8,7 +8,8 @@
 #   export API_HASH="your_api_hash"
 #   export BOT_TOKEN="123456:ABC..."
 #   export OWNER_ID="123456789"
-#   export MONGO_URI="mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority"
+#   export DATABASE_URL="mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority"
+#   # (MONGO_URI is also supported as an alias for DATABASE_URL)
 #   # Optional: LOG_CHANNEL, SUDO_USERS, EVERYONE_CHATS, PORT, etc.
 #   bash deploy.vps
 #
@@ -140,7 +141,7 @@ run_compose() {
 # ------------------------------------------------------------------------------
 # 2. Generate .env with strict priority AND validate credentials in Python
 #    Priority: config.py / defaults  <  existing config.env / .env  <  shell exports
-#    (Never `source .env` in bash so '&' and '$' in MONGO_URI never break!)
+#    Supports both DATABASE_URL and MONGO_URI (synced automatically).
 # ------------------------------------------------------------------------------
 _dir_base="$(basename "$SCRIPT_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/-\+/-/g; s/^-//; s/-$//' | cut -c1-28)"
 [[ -z "$_dir_base" ]] && _dir_base="encoder"
@@ -164,7 +165,7 @@ default_project = sys.argv[2]
 
 keys = [
     "API_ID", "API_HASH", "BOT_TOKEN", "OWNER_ID",
-    "MONGO_URI", "SESSION_NAME",
+    "DATABASE_URL", "MONGO_URI", "SESSION_NAME",
     "SUDO_USERS", "EVERYONE_CHATS", "LOG_CHANNEL",
     "DOWNLOAD_DIR", "ENCODE_DIR",
     "DRIVE_DIR", "INDEX_URL",
@@ -193,6 +194,15 @@ def strip_outer_quotes(v: str) -> str:
         return v[1:-1].strip()
     return v
 
+def sync_db_alias(d: dict, source: dict):
+    """Keep DATABASE_URL and MONGO_URI synchronized within a priority tier."""
+    db_url = strip_outer_quotes(str(source.get("DATABASE_URL") or ""))
+    mongo_uri = strip_outer_quotes(str(source.get("MONGO_URI") or ""))
+    chosen = db_url or mongo_uri
+    if chosen:
+        d["DATABASE_URL"] = chosen
+        d["MONGO_URI"] = chosen
+
 # Tier 1b: Optional config.py
 config_py = os.path.join(script_dir, "config.py")
 if os.path.isfile(config_py):
@@ -203,6 +213,7 @@ if os.path.isfile(config_py):
         for k in keys:
             if k in ns and ns[k] is not None and str(ns[k]).strip() != "":
                 merged[k] = strip_outer_quotes(str(ns[k]))
+        sync_db_alias(merged, ns)
     except Exception as e:
         print(f"[WARN] Could not parse config.py: {e}", file=sys.stderr)
 
@@ -229,11 +240,13 @@ for fname in ("config.env", ".env"):
     for k, v in parsed.items():
         if v != "":
             merged[k] = v
+    sync_db_alias(merged, parsed)
 
 # Tier 3: Shell-exported environment variables ALWAYS override everything
 for k in keys:
     if k in os.environ and os.environ[k].strip() != "":
         merged[k] = strip_outer_quotes(os.environ[k])
+sync_db_alias(merged, os.environ)
 
 # Sanitize COMPOSE_PROJECT_NAME for Docker Compose compatibility
 proj = re.sub(r"[^a-z0-9_-]", "-", merged.get("COMPOSE_PROJECT_NAME", default_project).lower())
@@ -263,17 +276,23 @@ with open(out_path, "w", encoding="utf-8", newline="\n") as f:
             val = str(v).replace("\r", "").replace("\n", "")
             f.write(f"{k}={val}\n")
 
-# Validate required credentials
-required = ["API_ID", "API_HASH", "BOT_TOKEN", "OWNER_ID", "MONGO_URI"]
-missing = [k for k in required if not merged.get(k, "").strip()]
+# Validate required credentials (DATABASE_URL / MONGO_URI both accepted & synced)
+db_value = merged.get("DATABASE_URL", "").strip() or merged.get("MONGO_URI", "").strip()
+missing = []
+for k in ("API_ID", "API_HASH", "BOT_TOKEN", "OWNER_ID"):
+    if not merged.get(k, "").strip():
+        missing.append(k)
+if not db_value:
+    missing.append("DATABASE_URL (or MONGO_URI)")
+
 if missing:
-    print(f"[ERROR] Missing required credential(s): {' '.join(missing)}", file=sys.stderr)
+    print(f"[ERROR] Missing required credential(s): {', '.join(missing)}", file=sys.stderr)
     print("\nExport the required credentials and re-run:", file=sys.stderr)
     print('  export API_ID="123456"', file=sys.stderr)
     print('  export API_HASH="your_api_hash"', file=sys.stderr)
     print('  export BOT_TOKEN="123456:ABC..."', file=sys.stderr)
     print('  export OWNER_ID="123456789"', file=sys.stderr)
-    print('  export MONGO_URI="mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority"', file=sys.stderr)
+    print('  export DATABASE_URL="mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority"', file=sys.stderr)
     print("  bash deploy.vps", file=sys.stderr)
     print("\n(Optional: LOG_CHANNEL, SUDO_USERS, EVERYONE_CHATS, PORT)", file=sys.stderr)
     sys.exit(2)
@@ -291,8 +310,8 @@ if not owner_tokens or not all(re.fullmatch(r"-?[0-9]+", tok) for tok in owner_t
     print(f"[ERROR] OWNER_ID must be numeric Telegram user ID(s) (got: {merged['OWNER_ID']!r}).", file=sys.stderr)
     sys.exit(2)
 
-if not (merged["MONGO_URI"].startswith("mongodb://") or merged["MONGO_URI"].startswith("mongodb+srv://")):
-    print("[ERROR] MONGO_URI must start with 'mongodb://' or 'mongodb+srv://'.", file=sys.stderr)
+if not (db_value.startswith("mongodb://") or db_value.startswith("mongodb+srv://")):
+    print("[ERROR] DATABASE_URL / MONGO_URI must start with 'mongodb://' or 'mongodb+srv://'.", file=sys.stderr)
     sys.exit(2)
 
 port_val = merged.get("PORT", "8080")

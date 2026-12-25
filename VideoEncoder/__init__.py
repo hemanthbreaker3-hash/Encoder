@@ -57,7 +57,7 @@ def _parse_int_list(env_name: str) -> list:
     return list(set(result))
 
 
-# Main Required Credentials: API_ID, API_HASH, BOT_TOKEN, OWNER_ID, MONGO_URI
+# Main Required Credentials: API_ID, API_HASH, BOT_TOKEN, OWNER_ID, DATABASE_URL (or MONGO_URI)
 _api_id_raw = _clean_env("API_ID")
 try:
     api_id = int(_api_id_raw)
@@ -68,10 +68,12 @@ except ValueError:
 api_hash = _clean_env("API_HASH")
 bot_token = _clean_env("BOT_TOKEN")
 owner = _parse_int_list("OWNER_ID")
-database = _clean_env("MONGO_URI")
+database = _clean_env("DATABASE_URL") or _clean_env("MONGO_URI")
 
 if not api_hash or not bot_token or not owner or not database:
-    logging.error("Required credentials missing: API_ID, API_HASH, BOT_TOKEN, OWNER_ID, and MONGO_URI must be set.")
+    logging.error(
+        "Required credentials missing: API_ID, API_HASH, BOT_TOKEN, OWNER_ID, and DATABASE_URL (or MONGO_URI) must be set."
+    )
     sys.exit(1)
 
 # Optional Credentials & Defaults
