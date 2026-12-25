@@ -1,8 +1,16 @@
+import asyncio
 import inspect
+import logging
+import os
 import re
-from typing import Optional
+from typing import Any, Dict, Optional
 
-from pyrogram.types import InlineKeyboardButton
+import httpx
+from pyrogram import enums
+from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.types import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
+
+LOGGER = logging.getLogger(__name__)
 
 _SC_MAP = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -13,9 +21,6 @@ _SC_MAP = str.maketrans(
 _SKIP_RE = re.compile(
     r"(<[^>]+>|&[a-zA-Z0-9#]+;|https?://\S+|@[A-Za-z0-9_]+|\{[a-zA-Z0-9_]+\}|(?<!\w)/[a-zA-Z0-9_]+)"
 )
-
-# Cache detected native Telegram KeyboardButtonStyle adapter for the active pyrogram/cbgram build
-_STYLE_ADAPTER = None
 
 _DANGER_HINTS = (
     "cancel",
@@ -66,6 +71,8 @@ _SUCCESS_HINTS = (
     "📌",
 )
 
+_HTTP_CLIENTS: Dict[int, httpx.AsyncClient] = {}
+
 
 def sc(text: str) -> str:
     """Convert plain ASCII letters to crisp tiny Unicode Small Caps, preserving emojis, digits, tags, URLs, @handles, {vars} & /cmds."""
@@ -86,19 +93,22 @@ def bsc(text: str) -> str:
     return f"<b>{sc(text)}</b>"
 
 
-def _infer_style(text: str, callback_data: Optional[str] = None, url: Optional[str] = None) -> str:
+def infer_button_style(
+    text: str,
+    callback_data: Optional[str] = None,
+    url: Optional[str] = None,
+) -> str:
     """
-    Assign native Telegram KeyboardButtonStyle semantic color:
-      - 'danger'  (red)   -> destructive / stop / close / off actions
-      - 'success' (green) -> positive / add / confirm / refresh / on actions
-      - 'primary' (blue)  -> main navigation / settings / info / links
+    Always return a valid Telegram native button style ('primary', 'success', or 'danger'):
+      - 'danger'  (red)   -> destructive / stop / close / delete / OFF toggles
+      - 'success' (green) -> positive / add / confirm / refresh / backup / ON toggles
+      - 'primary' (blue)  -> main actions / navigation / settings / links
     """
     raw_t = (text or "").strip()
     low_t = raw_t.lower()
-    low_cb = (callback_data or "").lower()
+    low_cb = (callback_data or "").lower() if isinstance(callback_data, str) else ""
     combined = f"{low_t} {low_cb}"
 
-    # Explicit ON/OFF toggle detection first
     if " off" in low_t or low_t.endswith("off") or "disabled" in low_t or "❌" in raw_t or "🔴" in raw_t:
         return "danger"
     if " on" in low_t or low_t.endswith("on") or "enabled" in low_t or "✅" in raw_t or "🟢" in raw_t:
@@ -115,121 +125,6 @@ def _infer_style(text: str, callback_data: Optional[str] = None, url: Optional[s
     return "primary"
 
 
-def _make_raw_style(style_name: str):
-    """Build MTProto raw.types.KeyboardButtonStyle(bg_primary/bg_danger/bg_success)."""
-    try:
-        from pyrogram import raw
-
-        cls = getattr(raw.types, "KeyboardButtonStyle", None)
-        if cls is None:
-            return None
-        if style_name == "primary":
-            return cls(bg_primary=True)
-        if style_name == "danger":
-            return cls(bg_danger=True)
-        if style_name == "success":
-            return cls(bg_success=True)
-    except Exception:
-        pass
-    return None
-
-
-def _detect_style_adapter():
-    """
-    Probe the installed pyrogram/cbgram build once and return a callable
-    `(text, kwargs, style_name) -> InlineKeyboardButton` that attaches Telegram's
-    native KeyboardButtonStyle (https://core.telegram.org/api/bots/buttons).
-    """
-    global _STYLE_ADAPTER
-    if _STYLE_ADAPTER is not None:
-        return _STYLE_ADAPTER
-
-    try:
-        sig = inspect.signature(InlineKeyboardButton.__init__)
-        accepts_style = "style" in sig.parameters
-    except Exception:
-        accepts_style = False
-
-    def _try_candidate(build_style_val):
-        try:
-            val = build_style_val("primary")
-            if val is None:
-                return None
-            probe = InlineKeyboardButton("test", callback_data="test", style=val)
-            # Verify MTProto serialization succeeds when write() is available
-            if hasattr(probe, "write"):
-                probe.write()
-            return build_style_val
-        except Exception:
-            return None
-
-    if accepts_style:
-        # 1. pyrogram.enums.ButtonStyle (PRIMARY / DANGER / SUCCESS)
-        def _from_enum(name: str):
-            from pyrogram import enums
-
-            bs = getattr(enums, "ButtonStyle", None)
-            if bs is None:
-                return None
-            return getattr(bs, name.upper(), None)
-
-        # 2. pyrogram.types.KeyboardButtonStyle(bg_primary=True, ...)
-        def _from_types_kbs(name: str):
-            from pyrogram import types as ptypes
-
-            kbs = getattr(ptypes, "KeyboardButtonStyle", None)
-            if kbs is None:
-                return None
-            return kbs(**{f"bg_{name}": True})
-
-        # 3. pyrogram.raw.types.KeyboardButtonStyle(bg_primary=True, ...)
-        def _from_raw_kbs(name: str):
-            return _make_raw_style(name)
-
-        # 4. Plain string ('primary' / 'danger' / 'success')
-        def _from_str(name: str):
-            return name
-
-        for builder in (_from_enum, _from_types_kbs, _from_raw_kbs, _from_str):
-            winner = _try_candidate(builder)
-            if winner is not None:
-                def _adapter_native(text, kwargs, style_name, _w=winner):
-                    sv = _w(style_name) if style_name in ("primary", "danger", "success") else None
-                    if sv is not None:
-                        return InlineKeyboardButton(text, style=sv, **kwargs)
-                    return InlineKeyboardButton(text, **kwargs)
-
-                _STYLE_ADAPTER = _adapter_native
-                return _STYLE_ADAPTER
-
-    # 5. Direct MTProto raw.types.KeyboardButtonStyle injection on button.write()
-    if _make_raw_style("primary") is not None:
-        def _adapter_raw_patch(text, kwargs, style_name):
-            button = InlineKeyboardButton(text, **kwargs)
-            if style_name in ("primary", "danger", "success") and hasattr(button, "write"):
-                orig_write = button.write
-
-                def _styled_write(_orig=orig_write, _sn=style_name):
-                    raw_btn = _orig()
-                    rs = _make_raw_style(_sn)
-                    if rs is not None and hasattr(raw_btn, "style"):
-                        raw_btn.style = rs
-                    return raw_btn
-
-                button.write = _styled_write
-            return button
-
-        _STYLE_ADAPTER = _adapter_raw_patch
-        return _STYLE_ADAPTER
-
-    # 6. Safe fallback if running on an older TL layer without KeyboardButtonStyle
-    def _adapter_plain(text, kwargs, _style_name):
-        return InlineKeyboardButton(text, **kwargs)
-
-    _STYLE_ADAPTER = _adapter_plain
-    return _STYLE_ADAPTER
-
-
 def btn(
     text: str,
     callback_data: Optional[str] = None,
@@ -237,12 +132,358 @@ def btn(
     style: Optional[str] = None,
 ) -> InlineKeyboardButton:
     """
-    Create a native Telegram colored InlineKeyboardButton with crisp tiny small-caps text.
-    `style` can be 'primary' (blue), 'success' (green), 'danger' (red), 'default' (neutral),
-    or omitted for automatic semantic coloring.
+    Create an InlineKeyboardButton with crisp tiny small-caps text and tagged native
+    Telegram color style ('primary' | 'success' | 'danger').
     """
     styled_text = sc(text)
-    chosen_style = (style or _infer_style(text, callback_data=callback_data, url=url)).lower()
-    kwargs = {"url": url} if url is not None else {"callback_data": callback_data}
-    adapter = _detect_style_adapter()
-    return adapter(styled_text, kwargs, chosen_style)
+    chosen_style = (style or infer_button_style(text, callback_data=callback_data, url=url)).lower()
+    if chosen_style not in ("primary", "success", "danger"):
+        chosen_style = "primary"
+
+    if url is not None:
+        button = InlineKeyboardButton(styled_text, url=url)
+    else:
+        button = InlineKeyboardButton(styled_text, callback_data=callback_data)
+
+    # Tag style so Bot API colored-button router serializes `"style": chosen_style`
+    setattr(button, "_btn_style", chosen_style)
+    return button
+
+
+def _serialize_inline_markup(reply_markup: Any) -> Optional[Dict[str, Any]]:
+    """Convert a Pyrogram/cbgram InlineKeyboardMarkup into Telegram Bot API JSON with native `style`."""
+    if not isinstance(reply_markup, InlineKeyboardMarkup):
+        return None
+    rows = getattr(reply_markup, "inline_keyboard", None)
+    if not rows:
+        return None
+
+    out_rows = []
+    for row in rows:
+        out_row = []
+        for b in row:
+            item: Dict[str, Any] = {"text": str(getattr(b, "text", "") or "")}
+            b_url = getattr(b, "url", None)
+            b_cb = getattr(b, "callback_data", None)
+            if isinstance(b_cb, bytes):
+                b_cb = b_cb.decode("utf-8", errors="replace")
+
+            if b_url is not None:
+                item["url"] = b_url
+            elif b_cb is not None:
+                item["callback_data"] = str(b_cb)
+            elif getattr(b, "switch_inline_query", None) is not None:
+                item["switch_inline_query"] = b.switch_inline_query
+            elif getattr(b, "switch_inline_query_current_chat", None) is not None:
+                item["switch_inline_query_current_chat"] = b.switch_inline_query_current_chat
+            elif getattr(b, "web_app", None) is not None:
+                wa = b.web_app
+                item["web_app"] = {"url": getattr(wa, "url", str(wa))}
+
+            style = getattr(b, "_btn_style", None) or infer_button_style(
+                item["text"], callback_data=b_cb, url=b_url
+            )
+            if style in ("primary", "success", "danger"):
+                item["style"] = style
+            out_row.append(item)
+        if out_row:
+            out_rows.append(out_row)
+
+    return {"inline_keyboard": out_rows} if out_rows else None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    client = _HTTP_CLIENTS.get(loop_id)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(25.0, connect=10.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+        _HTTP_CLIENTS[loop_id] = client
+    return client
+
+
+async def _bot_api_request(bot_token: str, method: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Send a JSON request to Telegram's official Bot API (supports native `style` on all buttons)."""
+    url = f"https://api.telegram.org/bot{bot_token}/{method}"
+    http = _get_http_client()
+    resp = await http.post(url, json=payload)
+    data = resp.json()
+
+    if data.get("ok"):
+        return data.get("result")
+
+    err_code = data.get("error_code", 0)
+    desc = str(data.get("description") or "")
+    low_desc = desc.lower()
+
+    if "message is not modified" in low_desc:
+        raise MessageNotModified()
+
+    if err_code == 429:
+        retry_after = int((data.get("parameters") or {}).get("retry_after") or 5)
+        try:
+            raise FloodWait(value=retry_after)
+        except TypeError:
+            raise FloodWait(retry_after)
+
+    LOGGER.warning(f"Bot API {method} failed ({err_code}): {desc}")
+    return None
+
+
+def _resolve_parse_mode(client: Any, parse_mode: Any) -> Optional[str]:
+    pm = parse_mode if parse_mode is not None else getattr(client, "parse_mode", None)
+    if pm is None:
+        return "HTML"
+    if pm == enums.ParseMode.DISABLED or str(pm).lower().endswith("disabled"):
+        return None
+    if pm == enums.ParseMode.MARKDOWN or str(pm).lower().endswith("markdown"):
+        return "Markdown"
+    return "HTML"
+
+
+def _chat_type_enum(raw_type: str):
+    mapping = {
+        "private": getattr(enums.ChatType, "PRIVATE", None),
+        "group": getattr(enums.ChatType, "GROUP", None),
+        "supergroup": getattr(enums.ChatType, "SUPERGROUP", None),
+        "channel": getattr(enums.ChatType, "CHANNEL", None),
+    }
+    return mapping.get((raw_type or "").lower())
+
+
+def _build_pyro_message(
+    client: Any,
+    res: Dict[str, Any],
+    fallback_chat_id: Any,
+    reply_markup: Any = None,
+) -> Message:
+    """Wrap a Bot API Message dict into a bound cbgram/pyrogram Message object."""
+    chat_data = res.get("chat") or {}
+    chat_id = chat_data.get("id", fallback_chat_id)
+    chat_obj = Chat(
+        id=chat_id,
+        type=_chat_type_enum(chat_data.get("type", "")),
+        title=chat_data.get("title"),
+        username=chat_data.get("username"),
+        first_name=chat_data.get("first_name"),
+        last_name=chat_data.get("last_name"),
+        client=client,
+    )
+
+    from_data = res.get("from")
+    from_user = None
+    if isinstance(from_data, dict) and from_data.get("id"):
+        from_user = User(
+            id=from_data["id"],
+            is_bot=bool(from_data.get("is_bot", True)),
+            first_name=from_data.get("first_name") or "",
+            last_name=from_data.get("last_name"),
+            username=from_data.get("username"),
+            client=client,
+        )
+
+    msg = Message(
+        id=int(res.get("message_id", 0)),
+        from_user=from_user,
+        chat=chat_obj,
+        text=res.get("text"),
+        caption=res.get("caption"),
+        reply_markup=reply_markup,
+        client=client,
+    )
+    # Guarantee bound methods (.edit, .edit_text, .delete, .reply) work across all Pyrogram/cbgram forks
+    msg._client = client
+    return msg
+
+
+def _extract_reply_to_id(kwargs: Dict[str, Any]) -> Optional[int]:
+    rtid = kwargs.get("reply_to_message_id")
+    if rtid:
+        return int(rtid)
+    rp = kwargs.get("reply_parameters")
+    if rp is not None and getattr(rp, "message_id", None):
+        return int(rp.message_id)
+    return None
+
+
+def _is_preview_disabled(kwargs: Dict[str, Any]) -> bool:
+    if kwargs.get("disable_web_page_preview"):
+        return True
+    lpo = kwargs.get("link_preview_options")
+    if lpo is not None and getattr(lpo, "is_disabled", False):
+        return True
+    return False
+
+
+def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
+    """
+    Hook cbgram/pyrogram Client methods so every InlineKeyboardMarkup renders with
+    100% native Telegram colored buttons (`style`: primary/success/danger) via Bot API,
+    while preserving full 2GB cbgram+cbcrypto MTProto media upload speeds.
+    """
+    if not bot_token or getattr(client, "_colored_buttons_installed", False):
+        return
+    setattr(client, "_colored_buttons_installed", True)
+
+    orig_send_message = client.send_message
+    orig_edit_message_text = client.edit_message_text
+    orig_edit_reply_markup = client.edit_message_reply_markup
+    orig_send_photo = client.send_photo
+    orig_send_video = client.send_video
+    orig_send_document = client.send_document
+
+    async def _send_message(chat_id, text, *args, **kwargs):
+        rm = kwargs.get("reply_markup")
+        serialized = _serialize_inline_markup(rm)
+        if serialized is not None and not args and isinstance(chat_id, (int, str)):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": str(text),
+                "reply_markup": serialized,
+            }
+            pm = _resolve_parse_mode(client, kwargs.get("parse_mode"))
+            if pm:
+                payload["parse_mode"] = pm
+            if _is_preview_disabled(kwargs):
+                payload["link_preview_options"] = {"is_disabled": True}
+            if kwargs.get("disable_notification"):
+                payload["disable_notification"] = True
+            rtid = _extract_reply_to_id(kwargs)
+            if rtid:
+                payload["reply_parameters"] = {
+                    "message_id": rtid,
+                    "allow_sending_without_reply": True,
+                }
+            if kwargs.get("message_thread_id"):
+                payload["message_thread_id"] = int(kwargs["message_thread_id"])
+            try:
+                res = await _bot_api_request(bot_token, "sendMessage", payload)
+                if isinstance(res, dict):
+                    return _build_pyro_message(client, res, chat_id, reply_markup=rm)
+            except (FloodWait, MessageNotModified):
+                raise
+            except Exception as e:
+                LOGGER.debug(f"Bot API sendMessage fallback to cbgram: {e}")
+        return await orig_send_message(chat_id, text, *args, **kwargs)
+
+    async def _edit_message_text(chat_id, message_id, text, *args, **kwargs):
+        rm = kwargs.get("reply_markup")
+        serialized = _serialize_inline_markup(rm)
+        if serialized is not None and not args and isinstance(chat_id, (int, str)):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "message_id": int(message_id),
+                "text": str(text),
+                "reply_markup": serialized,
+            }
+            pm = _resolve_parse_mode(client, kwargs.get("parse_mode"))
+            if pm:
+                payload["parse_mode"] = pm
+            if _is_preview_disabled(kwargs):
+                payload["link_preview_options"] = {"is_disabled": True}
+            try:
+                res = await _bot_api_request(bot_token, "editMessageText", payload)
+                if isinstance(res, dict):
+                    return _build_pyro_message(client, res, chat_id, reply_markup=rm)
+            except (FloodWait, MessageNotModified):
+                raise
+            except Exception as e:
+                LOGGER.debug(f"Bot API editMessageText fallback to cbgram: {e}")
+        return await orig_edit_message_text(chat_id, message_id, text, *args, **kwargs)
+
+    async def _edit_reply_markup(chat_id, message_id, reply_markup=None, *args, **kwargs):
+        serialized = _serialize_inline_markup(reply_markup)
+        if serialized is not None and not args and isinstance(chat_id, (int, str)):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "message_id": int(message_id),
+                "reply_markup": serialized,
+            }
+            try:
+                res = await _bot_api_request(bot_token, "editMessageReplyMarkup", payload)
+                if isinstance(res, dict):
+                    return _build_pyro_message(client, res, chat_id, reply_markup=reply_markup)
+            except (FloodWait, MessageNotModified):
+                raise
+            except Exception as e:
+                LOGGER.debug(f"Bot API editMessageReplyMarkup fallback to cbgram: {e}")
+        return await orig_edit_reply_markup(chat_id, message_id, reply_markup=reply_markup, *args, **kwargs)
+
+    async def _apply_markup_post_send(sent_msg, rm):
+        if sent_msg is None:
+            return sent_msg
+        serialized = _serialize_inline_markup(rm)
+        if serialized is None:
+            return sent_msg
+        try:
+            cid = sent_msg.chat.id if getattr(sent_msg, "chat", None) else None
+            mid = getattr(sent_msg, "id", None)
+            if cid and mid:
+                await _bot_api_request(
+                    bot_token,
+                    "editMessageReplyMarkup",
+                    {"chat_id": cid, "message_id": int(mid), "reply_markup": serialized},
+                )
+        except Exception as e:
+            LOGGER.debug(f"Post-upload colored markup skipped: {e}")
+        return sent_msg
+
+    async def _send_photo(chat_id, photo, *args, **kwargs):
+        rm = kwargs.get("reply_markup")
+        serialized = _serialize_inline_markup(rm)
+        if (
+            serialized is not None
+            and not args
+            and isinstance(chat_id, (int, str))
+            and isinstance(photo, str)
+            and not os.path.exists(photo)
+        ):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "photo": photo,
+                "reply_markup": serialized,
+            }
+            if kwargs.get("caption"):
+                payload["caption"] = str(kwargs["caption"])
+            pm = _resolve_parse_mode(client, kwargs.get("parse_mode"))
+            if pm:
+                payload["parse_mode"] = pm
+            rtid = _extract_reply_to_id(kwargs)
+            if rtid:
+                payload["reply_parameters"] = {
+                    "message_id": rtid,
+                    "allow_sending_without_reply": True,
+                }
+            try:
+                res = await _bot_api_request(bot_token, "sendPhoto", payload)
+                if isinstance(res, dict):
+                    return _build_pyro_message(client, res, chat_id, reply_markup=rm)
+            except (FloodWait, MessageNotModified):
+                raise
+            except Exception as e:
+                LOGGER.debug(f"Bot API sendPhoto fallback to cbgram: {e}")
+        sent = await orig_send_photo(chat_id, photo, *args, **kwargs)
+        return await _apply_markup_post_send(sent, rm)
+
+    async def _send_video(chat_id, video, *args, **kwargs):
+        rm = kwargs.get("reply_markup")
+        sent = await orig_send_video(chat_id, video, *args, **kwargs)
+        return await _apply_markup_post_send(sent, rm)
+
+    async def _send_document(chat_id, document, *args, **kwargs):
+        rm = kwargs.get("reply_markup")
+        sent = await orig_send_document(chat_id, document, *args, **kwargs)
+        return await _apply_markup_post_send(sent, rm)
+
+    client.send_message = _send_message
+    client.edit_message_text = _edit_message_text
+    client.edit_message_reply_markup = _edit_reply_markup
+    client.send_photo = _send_photo
+    client.send_video = _send_video
+    client.send_document = _send_document
+    LOGGER.info("Installed native Telegram Bot API colored button styling on cbgram client.")

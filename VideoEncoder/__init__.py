@@ -191,3 +191,7 @@ app = Client(
     workers=workers_count,
     ipv6=False,
 )
+
+from .utils.ui_style import install_bot_api_colored_buttons
+
+install_bot_api_colored_buttons(app, bot_token)
