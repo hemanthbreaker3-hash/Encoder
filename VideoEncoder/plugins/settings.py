@@ -15,7 +15,7 @@ from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, memory_file
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat, output
-from ..utils.settings import OpenSettings, UserCustomSettings, _collect_user_summary
+from ..utils.settings import CaptionFontSettings, OpenSettings, UserCustomSettings, _collect_user_summary
 from ..utils.ui_style import bsc, btn, sc
 
 # Pending per-user settings input state keyed by (chat_id, user_id)
@@ -57,6 +57,20 @@ async def user_settings_callbacks(client: Client, cb: CallbackQuery):
             _user_set_state.pop(key, None)
             await UserCustomSettings(cb.message, user_id=uid)
             await cb.answer()
+
+        elif action == "cap_font":
+            _user_set_state.pop(key, None)
+            await CaptionFontSettings(cb.message, user_id=uid)
+            await cb.answer()
+
+        elif action == "toggle_cap_bold":
+            cur = (await db.get_caption_bold(uid)) is True
+            await db.set_caption_bold(uid, not cur)
+            await cb.answer(
+                "✅ Bold Caption Enabled!" if not cur else "🔤 Bold Caption Disabled (Normal)",
+                show_alert=False,
+            )
+            await CaptionFontSettings(cb.message, user_id=uid)
 
         elif action == "reset":
             _user_set_state.pop(key, None)
@@ -128,7 +142,8 @@ async def user_settings_callbacks(client: Client, cb: CallbackQuery):
                     f"╭── {bsc('📝 SET CUSTOM UPLOAD CAPTION')}\n"
                     f"│ {sc('Send your custom caption text (HTML supported).')}\n"
                     f"│ {bsc('◈ Variables')}: <code>{{filename}}</code> • <code>{{size}}</code> • <code>{{duration}}</code>\n"
-                    f"│ <code>{{resolution}}</code> • <code>{{codec}}</code> • <code>{{brand}}</code>"
+                    f"│ <code>{{resolution}}</code> • <code>{{codec}}</code> • <code>{{brand}}</code>\n"
+                    f"│ <code>{{languages}}</code> (English) • <code>{{languagesn}}</code> (Native)"
                 ),
                 "set_wm": (
                     f"╭── {bsc('💧 SET MANUAL WATERMARK TEXT')}\n"

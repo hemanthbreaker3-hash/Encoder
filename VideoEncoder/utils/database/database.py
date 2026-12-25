@@ -72,6 +72,7 @@ class Database:
             user_metadata=None,
             user_watermark=None,
             user_caption=None,
+            caption_bold=False,
         )
 
     async def add_user(self, id):
@@ -448,6 +449,13 @@ class Database:
     async def set_user_caption(self, id, text):
         val = str(text).strip() if text else None
         await self.col.update_one({"id": int(id)}, {"$set": {"user_caption": val}}, upsert=True)
+
+    async def set_caption_bold(self, id, caption_bold):
+        await self.col.update_one({"id": int(id)}, {"$set": {"caption_bold": bool(caption_bold)}}, upsert=True)
+
+    async def get_caption_bold(self, id):
+        user = await self._get_user(id)
+        return bool(user.get("caption_bold", False))
 
     async def get_user_caption(self, id):
         user = await self._get_user(id)

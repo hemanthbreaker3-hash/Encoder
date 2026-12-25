@@ -79,6 +79,7 @@ async def _collect_user_summary(user_id: int) -> dict:
     effective_wm = user_wm or global_wm or f"Encoded By {BOT_HANDLE}"
 
     user_caption = await db.get_user_caption(user_id)
+    caption_bold = (await db.get_caption_bold(user_id)) is True
 
     return {
         "extensions": extensions,
@@ -111,6 +112,7 @@ async def _collect_user_summary(user_id: int) -> dict:
         "user_wm": user_wm,
         "effective_wm": effective_wm,
         "user_caption": user_caption,
+        "caption_bold": caption_bold,
     }
 
 
@@ -143,7 +145,7 @@ async def OpenSettings(event: Message, user_id: int):
             f"│ ▸ {sc('Target')}: <code>{'G-Drive' if s['drive'] else 'Telegram'}</code> ({'Doc' if s['doc'] else 'Video'})\n"
             f"│ ▸ {sc('Thumb')}: <code>{thumb_lbl}</code>\n"
             f"│ ▸ {sc('Meta')}: <code>{meta_preview}</code>\n"
-            f"│ ▸ {sc('Caption')}: <code>{cap_preview}</code>\n"
+            f"│ ▸ {sc('Caption')}: <code>{cap_preview}</code>  •  {sc('Font')}: <code>{'Bold ✅' if s['caption_bold'] else 'Normal'}</code>\n"
             f"│ ▸ {sc('WM')}: {sc('Static')} {'✅' if s['static_wm'] else '✖️'} | {sc('Motion')} {'✅' if s['motion_wm'] else '✖️'} (<code>{wm_preview}</code>, {s['opacity']}%)\n"
             f"│\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
@@ -162,11 +164,14 @@ async def OpenSettings(event: Message, user_id: int):
                         btn("✨ Extras & WM", callback_data="ExtraSettings"),
                     ],
                     [
+                        btn("🔤 Caption Font", callback_data="uset:cap_font"),
                         btn("📤 Backup Settings", callback_data="uset:backup"),
-                        btn("📥 Import Settings", callback_data="uset:import"),
                     ],
                     [
+                        btn("📥 Import Settings", callback_data="uset:import"),
                         btn("♻️ Reset Defaults", callback_data="uset:reset"),
+                    ],
+                    [
                         btn("✖️ Close", callback_data="closeMeh"),
                     ],
                 ]
@@ -201,10 +206,12 @@ async def UserCustomSettings(event: Message, user_id: int):
             f"│ ▸ {bsc('🏷 Manual Meta')}: <code>{meta_lbl}</code>\n"
             f"│ ▸ {bsc('💧 Manual WM')}: <code>{wm_lbl}</code>\n"
             f"│ ▸ {bsc('📝 Caption')}: <code>{cap_lbl}</code>\n"
+            f"│ ▸ {bsc('🔤 Caption Font')}: <code>{'Bold (Enabled ✅)' if s['caption_bold'] else 'Normal (Disabled)'}</code>\n"
             f"│\n"
             f"│ {bsc('◈ CAPTION VARIABLES')}\n"
             f"│ <code>{{filename}}</code> • <code>{{size}}</code> • <code>{{duration}}</code>\n"
             f"│ <code>{{resolution}}</code> • <code>{{codec}}</code> • <code>{{brand}}</code>\n"
+            f"│ <code>{{languages}}</code> (English) • <code>{{languagesn}}</code> (Native)\n"
             f"│\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
@@ -224,6 +231,9 @@ async def UserCustomSettings(event: Message, user_id: int):
                 btn("🗑 Clear Cap", callback_data="uset:del_cap"),
             ],
             [
+                btn("🔤 Caption Font", callback_data="uset:cap_font"),
+            ],
+            [
                 btn("💧 Set Watermark", callback_data="uset:set_wm"),
                 btn("🗑 Clear WM", callback_data="uset:del_wm"),
             ],
@@ -240,6 +250,58 @@ async def UserCustomSettings(event: Message, user_id: int):
         pass
     except Exception as e:
         LOGGER.error(f"Error in UserCustomSettings: {e}")
+        try:
+            await event.edit(f"<b>❌ {sc('Error')}:</b> <code>{html.escape(str(e))}</code>")
+        except Exception:
+            pass
+
+
+
+
+# Caption Font Settings (Bold Enable / Disable)
+async def CaptionFontSettings(event: Message, user_id: int):
+    try:
+        bold_on = (await db.get_caption_bold(user_id)) is True
+        status_lbl = "✅ Enabled (Total Caption in Bold)" if bold_on else "❌ Disabled (Normal Font)"
+        preview = (
+            "<b>Sample Caption • Telugu, Hindi | తెలుగు, हिन्दी</b>"
+            if bold_on
+            else "Sample Caption • Telugu, Hindi | తెలుగు, हिन्दी"
+        )
+        toggle_btn = (
+            btn("❌ Disable Bold", callback_data="uset:toggle_cap_bold")
+            if bold_on
+            else btn("✅ Enable Bold", callback_data="uset:toggle_cap_bold")
+        )
+
+        text = (
+            f"╭── {bsc(f'✦ {BOT_NAME} • CAPTION FONT ✦')}\n"
+            f"│\n"
+            f"│ ▸ {bsc('🔤 Bold Caption')}: <code>{status_lbl}</code>\n"
+            f"│ ▸ {sc('When enabled, your entire Telegram upload caption is sent in bold font.')}\n"
+            f"│ ▸ {sc('When disabled, your caption is sent in normal font.')}\n"
+            f"│\n"
+            f"│ {bsc('👁 PREVIEW')}\n"
+            f"│ {preview}\n"
+            f"│\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        rows = [
+            [toggle_btn],
+            [
+                btn("⬅️ Back", callback_data="uset:menu"),
+                btn("🏠 Settings", callback_data="OpenSettings"),
+            ],
+            [btn("✖️ Close", callback_data="closeMeh")],
+        ]
+        await event.edit(text=text, disable_web_page_preview=True, reply_markup=InlineKeyboardMarkup(rows))
+    except FloodWait as e:
+        await asyncio.sleep(e.value)
+        await CaptionFontSettings(event, user_id)
+    except MessageNotModified:
+        pass
+    except Exception as e:
+        LOGGER.error(f"Error in CaptionFontSettings: {e}")
         try:
             await event.edit(f"<b>❌ {sc('Error')}:</b> <code>{html.escape(str(e))}</code>")
         except Exception:

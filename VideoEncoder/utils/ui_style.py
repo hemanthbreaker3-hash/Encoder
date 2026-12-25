@@ -7,12 +7,14 @@ _SC_MAP = str.maketrans(
     "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
 )
 
-# Matches HTML tags, entities, URLs, or @handles so we never mangle them
-_SKIP_RE = re.compile(r"(<[^>]+>|&[a-zA-Z0-9#]+;|https?://\S+|@[A-Za-z0-9_]+)")
+# Preserve HTML tags, entities, URLs, @handles, {placeholders}, and /commands verbatim
+_SKIP_RE = re.compile(
+    r"(<[^>]+>|&[a-zA-Z0-9#]+;|https?://\S+|@[A-Za-z0-9_]+|\{[a-zA-Z0-9_]+\}|(?<!\w)/[a-zA-Z0-9_]+)"
+)
 
 
 def sc(text: str) -> str:
-    """Convert plain ASCII letters to crisp tiny Unicode Small Caps, preserving emojis, digits, tags, URLs & @handles."""
+    """Convert plain ASCII letters to crisp tiny Unicode Small Caps, preserving emojis, digits, tags, URLs, @handles, {vars} & /cmds."""
     if not text:
         return ""
     parts = _SKIP_RE.split(str(text))
