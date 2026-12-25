@@ -1,8 +1,10 @@
 import asyncio
+import functools
 import inspect
 import logging
 import os
 import re
+import types
 from typing import Any, Dict, Optional
 
 import httpx
@@ -145,7 +147,6 @@ def btn(
     else:
         button = InlineKeyboardButton(styled_text, callback_data=callback_data)
 
-    # Tag style so Bot API colored-button router serializes `"style": chosen_style`
     setattr(button, "_btn_style", chosen_style)
     return button
 
@@ -197,14 +198,14 @@ def _get_http_client() -> httpx.AsyncClient:
         loop_id = id(asyncio.get_running_loop())
     except RuntimeError:
         loop_id = 0
-    client = _HTTP_CLIENTS.get(loop_id)
-    if client is None or client.is_closed:
-        client = httpx.AsyncClient(
+    http = _HTTP_CLIENTS.get(loop_id)
+    if http is None or http.is_closed:
+        http = httpx.AsyncClient(
             timeout=httpx.Timeout(25.0, connect=10.0),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
-        _HTTP_CLIENTS[loop_id] = client
-    return client
+        _HTTP_CLIENTS[loop_id] = http
+    return http
 
 
 async def _bot_api_request(bot_token: str, method: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -256,6 +257,19 @@ def _chat_type_enum(raw_type: str):
     return mapping.get((raw_type or "").lower())
 
 
+def _safe_construct(cls, **kwargs):
+    """Filter kwargs against cls.__init__ signature so Pyrogram/cbgram fork differences never crash."""
+    try:
+        sig = inspect.signature(cls.__init__)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not has_varkw:
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+    except Exception:
+        pass
+    return cls(**kwargs)
+
+
 def _build_pyro_message(
     client: Any,
     res: Dict[str, Any],
@@ -265,7 +279,8 @@ def _build_pyro_message(
     """Wrap a Bot API Message dict into a bound cbgram/pyrogram Message object."""
     chat_data = res.get("chat") or {}
     chat_id = chat_data.get("id", fallback_chat_id)
-    chat_obj = Chat(
+    chat_obj = _safe_construct(
+        Chat,
         id=chat_id,
         type=_chat_type_enum(chat_data.get("type", "")),
         title=chat_data.get("title"),
@@ -274,11 +289,13 @@ def _build_pyro_message(
         last_name=chat_data.get("last_name"),
         client=client,
     )
+    chat_obj._client = client
 
     from_data = res.get("from")
     from_user = None
     if isinstance(from_data, dict) and from_data.get("id"):
-        from_user = User(
+        from_user = _safe_construct(
+            User,
             id=from_data["id"],
             is_bot=bool(from_data.get("is_bot", True)),
             first_name=from_data.get("first_name") or "",
@@ -286,8 +303,10 @@ def _build_pyro_message(
             username=from_data.get("username"),
             client=client,
         )
+        from_user._client = client
 
-    msg = Message(
+    msg = _safe_construct(
+        Message,
         id=int(res.get("message_id", 0)),
         from_user=from_user,
         chat=chat_obj,
@@ -296,7 +315,6 @@ def _build_pyro_message(
         reply_markup=reply_markup,
         client=client,
     )
-    # Guarantee bound methods (.edit, .edit_text, .delete, .reply) work across all Pyrogram/cbgram forks
     msg._client = client
     return msg
 
@@ -322,9 +340,10 @@ def _is_preview_disabled(kwargs: Dict[str, Any]) -> bool:
 
 def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
     """
-    Hook cbgram/pyrogram Client methods so every InlineKeyboardMarkup renders with
-    100% native Telegram colored buttons (`style`: primary/success/danger) via Bot API,
-    while preserving full 2GB cbgram+cbcrypto MTProto media upload speeds.
+    Hook cbgram/pyrogram Client methods (properly bound via types.MethodType) so every
+    InlineKeyboardMarkup renders with 100% native Telegram colored buttons
+    (`style`: primary/success/danger) via Bot API, while preserving full 2GB cbgram+cbcrypto
+    MTProto media upload speeds.
     """
     if not bot_token or getattr(client, "_colored_buttons_installed", False):
         return
@@ -336,83 +355,6 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
     orig_send_photo = client.send_photo
     orig_send_video = client.send_video
     orig_send_document = client.send_document
-
-    async def _send_message(chat_id, text, *args, **kwargs):
-        rm = kwargs.get("reply_markup")
-        serialized = _serialize_inline_markup(rm)
-        if serialized is not None and not args and isinstance(chat_id, (int, str)):
-            payload: Dict[str, Any] = {
-                "chat_id": chat_id,
-                "text": str(text),
-                "reply_markup": serialized,
-            }
-            pm = _resolve_parse_mode(client, kwargs.get("parse_mode"))
-            if pm:
-                payload["parse_mode"] = pm
-            if _is_preview_disabled(kwargs):
-                payload["link_preview_options"] = {"is_disabled": True}
-            if kwargs.get("disable_notification"):
-                payload["disable_notification"] = True
-            rtid = _extract_reply_to_id(kwargs)
-            if rtid:
-                payload["reply_parameters"] = {
-                    "message_id": rtid,
-                    "allow_sending_without_reply": True,
-                }
-            if kwargs.get("message_thread_id"):
-                payload["message_thread_id"] = int(kwargs["message_thread_id"])
-            try:
-                res = await _bot_api_request(bot_token, "sendMessage", payload)
-                if isinstance(res, dict):
-                    return _build_pyro_message(client, res, chat_id, reply_markup=rm)
-            except (FloodWait, MessageNotModified):
-                raise
-            except Exception as e:
-                LOGGER.debug(f"Bot API sendMessage fallback to cbgram: {e}")
-        return await orig_send_message(chat_id, text, *args, **kwargs)
-
-    async def _edit_message_text(chat_id, message_id, text, *args, **kwargs):
-        rm = kwargs.get("reply_markup")
-        serialized = _serialize_inline_markup(rm)
-        if serialized is not None and not args and isinstance(chat_id, (int, str)):
-            payload: Dict[str, Any] = {
-                "chat_id": chat_id,
-                "message_id": int(message_id),
-                "text": str(text),
-                "reply_markup": serialized,
-            }
-            pm = _resolve_parse_mode(client, kwargs.get("parse_mode"))
-            if pm:
-                payload["parse_mode"] = pm
-            if _is_preview_disabled(kwargs):
-                payload["link_preview_options"] = {"is_disabled": True}
-            try:
-                res = await _bot_api_request(bot_token, "editMessageText", payload)
-                if isinstance(res, dict):
-                    return _build_pyro_message(client, res, chat_id, reply_markup=rm)
-            except (FloodWait, MessageNotModified):
-                raise
-            except Exception as e:
-                LOGGER.debug(f"Bot API editMessageText fallback to cbgram: {e}")
-        return await orig_edit_message_text(chat_id, message_id, text, *args, **kwargs)
-
-    async def _edit_reply_markup(chat_id, message_id, reply_markup=None, *args, **kwargs):
-        serialized = _serialize_inline_markup(reply_markup)
-        if serialized is not None and not args and isinstance(chat_id, (int, str)):
-            payload: Dict[str, Any] = {
-                "chat_id": chat_id,
-                "message_id": int(message_id),
-                "reply_markup": serialized,
-            }
-            try:
-                res = await _bot_api_request(bot_token, "editMessageReplyMarkup", payload)
-                if isinstance(res, dict):
-                    return _build_pyro_message(client, res, chat_id, reply_markup=reply_markup)
-            except (FloodWait, MessageNotModified):
-                raise
-            except Exception as e:
-                LOGGER.debug(f"Bot API editMessageReplyMarkup fallback to cbgram: {e}")
-        return await orig_edit_reply_markup(chat_id, message_id, reply_markup=reply_markup, *args, **kwargs)
 
     async def _apply_markup_post_send(sent_msg, rm):
         if sent_msg is None:
@@ -430,10 +372,97 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
                     {"chat_id": cid, "message_id": int(mid), "reply_markup": serialized},
                 )
         except Exception as e:
-            LOGGER.debug(f"Post-upload colored markup skipped: {e}")
+            LOGGER.warning(f"Post-send colored markup skipped: {e}")
         return sent_msg
 
-    async def _send_photo(chat_id, photo, *args, **kwargs):
+    @functools.wraps(orig_send_message)
+    async def _send_message(self, chat_id, text, *args, **kwargs):
+        rm = kwargs.get("reply_markup")
+        serialized = _serialize_inline_markup(rm)
+        if serialized is not None and not args and isinstance(chat_id, (int, str)):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": str(text),
+                "reply_markup": serialized,
+            }
+            pm = _resolve_parse_mode(self, kwargs.get("parse_mode"))
+            if pm:
+                payload["parse_mode"] = pm
+            if _is_preview_disabled(kwargs):
+                payload["link_preview_options"] = {"is_disabled": True}
+            if kwargs.get("disable_notification"):
+                payload["disable_notification"] = True
+            rtid = _extract_reply_to_id(kwargs)
+            if rtid:
+                payload["reply_parameters"] = {
+                    "message_id": rtid,
+                    "allow_sending_without_reply": True,
+                }
+            if kwargs.get("message_thread_id"):
+                payload["message_thread_id"] = int(kwargs["message_thread_id"])
+            try:
+                res = await _bot_api_request(bot_token, "sendMessage", payload)
+                if isinstance(res, dict):
+                    return _build_pyro_message(self, res, chat_id, reply_markup=rm)
+            except (FloodWait, MessageNotModified):
+                raise
+            except Exception as e:
+                LOGGER.warning(f"Bot API sendMessage fallback to cbgram: {e}")
+        sent = await orig_send_message(chat_id, text, *args, **kwargs)
+        if serialized is not None:
+            return await _apply_markup_post_send(sent, rm)
+        return sent
+
+    @functools.wraps(orig_edit_message_text)
+    async def _edit_message_text(self, chat_id, message_id, text, *args, **kwargs):
+        rm = kwargs.get("reply_markup")
+        serialized = _serialize_inline_markup(rm)
+        if serialized is not None and not args and isinstance(chat_id, (int, str)):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "message_id": int(message_id),
+                "text": str(text),
+                "reply_markup": serialized,
+            }
+            pm = _resolve_parse_mode(self, kwargs.get("parse_mode"))
+            if pm:
+                payload["parse_mode"] = pm
+            if _is_preview_disabled(kwargs):
+                payload["link_preview_options"] = {"is_disabled": True}
+            try:
+                res = await _bot_api_request(bot_token, "editMessageText", payload)
+                if isinstance(res, dict):
+                    return _build_pyro_message(self, res, chat_id, reply_markup=rm)
+            except (FloodWait, MessageNotModified):
+                raise
+            except Exception as e:
+                LOGGER.warning(f"Bot API editMessageText fallback to cbgram: {e}")
+        edited = await orig_edit_message_text(chat_id, message_id, text, *args, **kwargs)
+        if serialized is not None:
+            return await _apply_markup_post_send(edited, rm)
+        return edited
+
+    @functools.wraps(orig_edit_reply_markup)
+    async def _edit_reply_markup(self, chat_id, message_id, reply_markup=None, *args, **kwargs):
+        serialized = _serialize_inline_markup(reply_markup)
+        if serialized is not None and not args and isinstance(chat_id, (int, str)):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "message_id": int(message_id),
+                "reply_markup": serialized,
+            }
+            try:
+                res = await _bot_api_request(bot_token, "editMessageReplyMarkup", payload)
+                if isinstance(res, dict):
+                    return _build_pyro_message(self, res, chat_id, reply_markup=reply_markup)
+            except (FloodWait, MessageNotModified):
+                raise
+            except Exception as e:
+                LOGGER.warning(f"Bot API editMessageReplyMarkup fallback to cbgram: {e}")
+        return await orig_edit_reply_markup(chat_id, message_id, reply_markup=reply_markup, *args, **kwargs)
+
+    @functools.wraps(orig_send_photo)
+    async def _send_photo(self, chat_id, photo, *args, **kwargs):
         rm = kwargs.get("reply_markup")
         serialized = _serialize_inline_markup(rm)
         if (
@@ -450,7 +479,7 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
             }
             if kwargs.get("caption"):
                 payload["caption"] = str(kwargs["caption"])
-            pm = _resolve_parse_mode(client, kwargs.get("parse_mode"))
+            pm = _resolve_parse_mode(self, kwargs.get("parse_mode"))
             if pm:
                 payload["parse_mode"] = pm
             rtid = _extract_reply_to_id(kwargs)
@@ -462,28 +491,30 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
             try:
                 res = await _bot_api_request(bot_token, "sendPhoto", payload)
                 if isinstance(res, dict):
-                    return _build_pyro_message(client, res, chat_id, reply_markup=rm)
+                    return _build_pyro_message(self, res, chat_id, reply_markup=rm)
             except (FloodWait, MessageNotModified):
                 raise
             except Exception as e:
-                LOGGER.debug(f"Bot API sendPhoto fallback to cbgram: {e}")
+                LOGGER.warning(f"Bot API sendPhoto fallback to cbgram: {e}")
         sent = await orig_send_photo(chat_id, photo, *args, **kwargs)
         return await _apply_markup_post_send(sent, rm)
 
-    async def _send_video(chat_id, video, *args, **kwargs):
+    @functools.wraps(orig_send_video)
+    async def _send_video(self, chat_id, video, *args, **kwargs):
         rm = kwargs.get("reply_markup")
         sent = await orig_send_video(chat_id, video, *args, **kwargs)
         return await _apply_markup_post_send(sent, rm)
 
-    async def _send_document(chat_id, document, *args, **kwargs):
+    @functools.wraps(orig_send_document)
+    async def _send_document(self, chat_id, document, *args, **kwargs):
         rm = kwargs.get("reply_markup")
         sent = await orig_send_document(chat_id, document, *args, **kwargs)
         return await _apply_markup_post_send(sent, rm)
 
-    client.send_message = _send_message
-    client.edit_message_text = _edit_message_text
-    client.edit_message_reply_markup = _edit_reply_markup
-    client.send_photo = _send_photo
-    client.send_video = _send_video
-    client.send_document = _send_document
+    client.send_message = types.MethodType(_send_message, client)
+    client.edit_message_text = types.MethodType(_edit_message_text, client)
+    client.edit_message_reply_markup = types.MethodType(_edit_reply_markup, client)
+    client.send_photo = types.MethodType(_send_photo, client)
+    client.send_video = types.MethodType(_send_video, client)
+    client.send_document = types.MethodType(_send_document, client)
     LOGGER.info("Installed native Telegram Bot API colored button styling on cbgram client.")

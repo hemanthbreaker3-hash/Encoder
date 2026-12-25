@@ -29,7 +29,8 @@ from .. import (
 )
 from ..utils.database.access_db import db
 from ..utils.helper import delete_downloads
-from ..utils.ui_style import btn
+from ..utils.ui_style import bsc, btn, sc
+from ..utils.user_session import get_session_info, start_user_session, stop_user_session
 
 # Pending admin input state keyed by (chat_id, user_id) so /panel works in BOTH DMs and Groups
 _panel_input_state = {}
@@ -49,6 +50,13 @@ async def _is_admin(message_or_cb) -> bool:
         return True
     db_sudo = [x for x in (await db.get_sudo() or "").replace(",", " ").split() if x.strip()]
     return str(uid) in db_sudo
+
+
+async def _has_log_or_dump_channel() -> tuple[bool, int | None, int]:
+    db_log = await db.get_log_channel()
+    effective_log = db_log if db_log is not None else log
+    channels = await db.get_channels_list()
+    return bool(effective_log or channels), effective_log, len(channels)
 
 
 def _parse_id_list(raw: str) -> list:
@@ -106,16 +114,24 @@ async def _render_main_panel():
     db_sudo = _parse_id_list(await db.get_sudo())
     db_auth = _parse_id_list(await db.get_chat())
     total_users = await db.total_users_count()
+    sess = await get_session_info()
+    if sess.get("active"):
+        sess_lbl = f"✅ Active ({sess.get('max_gb', 2)}GB • @{sess.get('username') or sess.get('id')})"
+    elif sess.get("has_saved"):
+        sess_lbl = "⚠️ Saved (Disconnected)"
+    else:
+        sess_lbl = "Not Set (2GB Bot Limit)"
 
     text = (
-        f"<b>🎛 {BOT_NAME} — Admin Control Panel</b>\n\n"
-        f"<b>• Log Channel:</b> <code>{effective_log if effective_log else 'Not Set (Optional)'}</code>\n"
-        f"<b>• Dump Channels:</b> <code>{len(channels)}</code> (Auto-Post: {'✅ ON' if auto_fwd else '❌ OFF'})\n"
-        f"<b>• Admins (DB / Env):</b> <code>{len(db_sudo)}</code> / <code>{len(sudo_users)}</code> (+ {len(owner)} Owner)\n"
-        f"<b>• Auth Chats (DB / Env):</b> <code>{len(db_auth)}</code> / <code>{len(everyone)}</code>\n"
-        f"<b>• Access Mode:</b> <code>{'🌐 Public' if public_mode else '🔒 Authorized Only'}</code>\n"
-        f"<b>• Active Queue:</b> <code>{len(data)}</code> | <b>Users:</b> <code>{total_users}</code>\n\n"
-        f"<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>"
+        f"╭── {bsc(f'🎛 {BOT_NAME} • ADMIN CONTROL PANEL')}\n"
+        f"│ ▸ {sc('Log Channel')}: <code>{effective_log if effective_log else 'Not Set'}</code>\n"
+        f"│ ▸ {sc('Dump Channels')}: <code>{len(channels)}</code> ({sc('Auto-Post')}: {'✅ ON' if auto_fwd else '❌ OFF'})\n"
+        f"│ ▸ {sc('User Session (4GB)')}: <code>{sess_lbl}</code>\n"
+        f"│ ▸ {sc('Admins (DB / Env)')}: <code>{len(db_sudo)}</code> / <code>{len(sudo_users)}</code> (+ {len(owner)} {sc('Owner')})\n"
+        f"│ ▸ {sc('Auth Chats (DB / Env)')}: <code>{len(db_auth)}</code> / <code>{len(everyone)}</code>\n"
+        f"│ ▸ {sc('Access Mode')}: <code>{'🌐 Public' if public_mode else '🔒 Authorized Only'}</code>\n"
+        f"│ ▸ {sc('Active Queue')}: <code>{len(data)}</code>  •  {sc('Users')}: <code>{total_users}</code>\n"
+        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
     )
     buttons = InlineKeyboardMarkup(
         [
@@ -128,16 +144,68 @@ async def _render_main_panel():
                 btn("🏷 Branding & WM", callback_data="panel:branding"),
             ],
             [
+                btn("🔑 User Session (4GB)", callback_data="panel:session", style="success" if sess.get("active") else "primary"),
+                btn("🛠 Bot Controls", callback_data="panel:ops"),
+            ],
+            [
                 btn(
                     f"🌐 Public: {'✅ ON' if public_mode else '❌ OFF'}",
                     callback_data="panel:toggle_public",
                 ),
-                btn("🛠 Bot Controls", callback_data="panel:ops"),
+                btn("🔄 Refresh", callback_data="panel:main"),
             ],
             [
-                btn("🔄 Refresh", callback_data="panel:main"),
                 btn("❌ Close", callback_data="closeMeh"),
             ],
+        ]
+    )
+    return text, buttons
+
+
+async def _render_session_panel():
+    has_ch, eff_log, dump_cnt = await _has_log_or_dump_channel()
+    sess = await get_session_info()
+    if sess.get("active"):
+        status_str = "✅ Connected & Ready"
+        acct_str = f"{html.escape(str(sess.get('name') or ''))} (@{sess.get('username') or 'no_username'}) [<code>{sess.get('id')}</code>]"
+        prem_str = "⭐ Telegram Premium (Up to 4GB Max-Speed)" if sess.get("is_premium") else "Standard Account (2GB Limit)"
+    elif sess.get("has_saved"):
+        status_str = f"⚠️ Saved but Offline ({html.escape(str(sess.get('error') or 'Tap Test to connect'))})"
+        acct_str = "Not connected"
+        prem_str = "Unknown"
+    else:
+        status_str = "❌ Not Configured"
+        acct_str = "None"
+        prem_str = "2GB Bot Limit Active"
+
+    ch_line = (
+        f"✅ Ready (Log: <code>{eff_log or 'None'}</code> • Dump: <code>{dump_cnt}</code>)"
+        if has_ch
+        else "❌ NOT CONFIGURED (Required before using Session!)"
+    )
+
+    text = (
+        f"╭── {bsc(f'🔑 {BOT_NAME} • USER SESSION (4GB)')}\n"
+        f"│ ▸ {sc('Status')}: <code>{status_str}</code>\n"
+        f"│ ▸ {sc('Account')}: {acct_str}\n"
+        f"│ ▸ {sc('Upload Tier')}: <code>{prem_str}</code>\n"
+        f"│ ▸ {sc('Log / Dump Channel')}: {ch_line}\n"
+        f"│\n"
+        f"│ {bsc('🚀 >2GB MAX-SPEED PIPELINE')}\n"
+        f"│ 1. {sc('Uploads >2GB via cbgram User Session to Log / Dump Channel')}\n"
+        f"│ 2. {sc('Bot instantly copies file to User DM & other Dump Channels')}\n"
+        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+    )
+    buttons = InlineKeyboardMarkup(
+        [
+            [
+                btn("➕ Set / Update Session String", callback_data="panel:set_session", style="success"),
+            ],
+            [
+                btn("🧪 Test / Reconnect", callback_data="panel:test_session", style="primary"),
+                btn("🗑 Clear Session", callback_data="panel:clear_session", style="danger"),
+            ],
+            [btn("🔙 Back to Panel", callback_data="panel:main")],
         ]
     )
     return text, buttons
@@ -461,6 +529,69 @@ async def panel_callbacks(client, cb: CallbackQuery):
             text, buttons = await _render_ops_panel()
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
             await cb.answer()
+
+        elif action == "session":
+            text, buttons = await _render_session_panel()
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+            await cb.answer()
+
+        elif action == "set_session":
+            has_ch, _, _ = await _has_log_or_dump_channel()
+            if not has_ch:
+                await cb.answer("❌ Log Channel or Dump Channel is not configured!", show_alert=True)
+                await cb.message.edit_text(
+                    f"╭── {bsc('❌ LOG / DUMP CHANNEL NOT CONFIGURED')}\n"
+                    f"│ {sc('You cannot set or use User Session (4GB) until a Log Channel or Dump Channel is configured.')}\n"
+                    f"│ {sc('Configure a Log or Dump Channel first, then come back here.')}\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
+                    reply_markup=InlineKeyboardMarkup([
+                        [btn("📢 Open Channels & Log", callback_data="panel:channels:0", style="success")],
+                        [btn("🔙 Back", callback_data="panel:session")],
+                    ]),
+                )
+                return
+            _panel_input_state[cid_key] = {
+                "action": "set_session",
+                "expires": time.time() + _INPUT_TIMEOUT,
+                "msg": cb.message,
+            }
+            await cb.message.edit_text(
+                f"<b>🔑 Set User Session String (Pyrogram / cbgram v2)</b>\n\n"
+                f"Send your Telegram Premium User Account <code>SESSION_STRING</code> now.\n"
+                f"<i>Your message will be automatically deleted right after saving for security.</i>\n"
+                f"<i>Timeout: {_INPUT_TIMEOUT}s</i>",
+                reply_markup=InlineKeyboardMarkup([[btn("✖️ Cancel", callback_data="panel:session", style="danger")]]),
+            )
+            await cb.answer()
+
+        elif action == "test_session":
+            has_ch, _, _ = await _has_log_or_dump_channel()
+            if not has_ch:
+                await cb.answer("❌ Configure a Log Channel or Dump Channel first!", show_alert=True)
+                return
+            saved = await db.get_session_string()
+            if not saved:
+                await cb.answer("No session string saved yet!", show_alert=True)
+            else:
+                await cb.answer("🧪 Testing & connecting User Session...")
+                try:
+                    info = await start_user_session(saved)
+                    await cb.message.reply_text(
+                        f"<b>✅ User Session Connected!</b>\n"
+                        f"<b>• Account:</b> {html.escape(str(info.get('name')))} (@{info.get('username') or 'none'})\n"
+                        f"<b>• Premium:</b> <code>{'⭐ YES (4GB)' if info.get('is_premium') else 'No (2GB)'}</code>"
+                    )
+                except Exception as se:
+                    await cb.message.reply_text(f"<b>❌ Session Connection Failed:</b> <code>{html.escape(str(se))}</code>")
+                text, buttons = await _render_session_panel()
+                await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "clear_session":
+            await db.set_session_string(None)
+            await stop_user_session()
+            await cb.answer("🗑 User Session cleared!", show_alert=True)
+            text, buttons = await _render_session_panel()
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "toggle_fwd":
             page = int(parts[2]) if len(parts) > 2 else 0
@@ -854,6 +985,42 @@ async def panel_input_listener(client: Client, message: Message):
             await db.set_custom_metadata(new_meta)
             await message.reply_text(f"<b>✅ Metadata Title Updated:</b> <code>{html.escape(new_meta)}</code>")
             text, buttons = await _render_branding_panel()
+            await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "set_session":
+            has_ch, _, _ = await _has_log_or_dump_channel()
+            if not has_ch:
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                await message.reply_text(
+                    f"╭── {bsc('❌ LOG / DUMP CHANNEL NOT CONFIGURED')}\n"
+                    f"│ {sc('Cannot save or use User Session until a Log Channel or Dump Channel is configured in')} <code>/panel</code> → <b>{sc('Channels & Log')}</b>.\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                )
+                return
+            raw_sess = (message.text or "").strip()
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            if not raw_sess or len(raw_sess) < 50:
+                await message.reply_text("<b>❌ Invalid session string. Please send a valid Pyrogram/cbgram v2 session string.</b>")
+                return
+            status_m = await message.reply_text("<b>🔑 Validating & starting cbgram User Session...</b>")
+            try:
+                info = await start_user_session(raw_sess)
+                await db.set_session_string(raw_sess)
+                await status_m.edit_text(
+                    f"<b>✅ User Session Saved & Active!</b>\n"
+                    f"<b>• Account:</b> {html.escape(str(info.get('name')))} (@{info.get('username') or 'none'})\n"
+                    f"<b>• Max Upload:</b> <code>{info.get('max_gb', 2)}GB</code> ({'⭐ Premium' if info.get('is_premium') else 'Standard'})\n"
+                    f"<i>Files &gt;2GB will automatically upload via this session to Log/Dump Channel and copy to User DM.</i>"
+                )
+            except Exception as se:
+                await status_m.edit_text(f"<b>❌ Invalid Session String:</b> <code>{html.escape(str(se))}</code>")
+            text, buttons = await _render_session_panel()
             await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "edit_wm":

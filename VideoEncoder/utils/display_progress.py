@@ -1,9 +1,25 @@
 import math
 import time
 
+from .. import BOT_HANDLE, BOT_NAME
 from .task_tracker import progress_buttons, render_live_progress_card, update_task
+from .ui_style import bsc, sc
 
 _last_update_times = {}
+
+
+def _render_standalone_bar(ud_type: str, pct: float, processed: str, total: str, speed: str, elapsed: str, eta: str) -> str:
+    blocks = 12
+    filled = max(0, min(blocks, int(round((pct / 100.0) * blocks))))
+    bar = "■" * filled + "□" * (blocks - filled)
+    return (
+        f"╭── {bsc(f'✦ {BOT_NAME} • {ud_type} ✦')}\n"
+        f"│ <code>[{bar}] {pct:.1f}%</code>\n"
+        f"│ ▸ {sc('Processed')}: <code>{processed}</code> / <code>{total}</code>\n"
+        f"│ ▸ {sc('Speed')}: <code>{speed}</code>  •  {sc('ETA')}: <code>{eta}</code>\n"
+        f"│ ▸ {sc('Elapsed')}: <code>{elapsed}</code>\n"
+        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+    )
 
 
 async def progress_for_pyrogram(current, total, ud_type, message, start):
@@ -18,19 +34,22 @@ async def progress_for_pyrogram(current, total, ud_type, message, start):
     eta_str = TimeFormatter(seconds=time_to_completion) if time_to_completion > 0 else "0s"
     elapsed_str = TimeFormatter(diff)
     stage = "Uploading" if "upload" in (ud_type or "").lower() else "Downloading"
+    proc_str = humanbytes(current)
+    tot_str = humanbytes(total)
+    spd_str = humanbytes(speed) + "/s"
 
     # Always keep live telemetry fresh for /mytask and Refresh button
     update_task(
         stage=stage,
         percent=percentage,
-        speed=humanbytes(speed) + "/s",
-        processed=humanbytes(current),
-        total=humanbytes(total),
+        speed=spd_str,
+        processed=proc_str,
+        total=tot_str,
         elapsed=elapsed_str,
         eta=eta_str,
     )
 
-    if current == total or (now - last_t) >= 5.0:
+    if current == total or (now - last_t) >= 4.0:
         _last_update_times[msg_key] = now
         if current == total:
             _last_update_times.pop(msg_key, None)
@@ -38,6 +57,11 @@ async def progress_for_pyrogram(current, total, ud_type, message, start):
             text = render_live_progress_card()
             if text:
                 await message.edit(text=text, reply_markup=progress_buttons())
+            else:
+                standalone = _render_standalone_bar(
+                    ud_type or stage, percentage, proc_str, tot_str, spd_str, elapsed_str, eta_str
+                )
+                await message.edit(text=standalone)
         except Exception:
             pass
 

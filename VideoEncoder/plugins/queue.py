@@ -37,17 +37,20 @@ async def get_title(i):
 def build_queue_buttons(pos):
     size = len(data)
     if size <= 1:
-        return [[btn("• Only Active Task •", callback_data="queue+-1")]]
-    if pos <= 0:
-        return [[btn("Next ➡️", callback_data="queue+1")]]
-    if pos + 1 < size:
         return [
-            [
-                btn("⬅️ Previous", callback_data=f"queue+{pos - 1}"),
-                btn("Next ➡️", callback_data=f"queue+{pos + 1}"),
-            ]
+            [btn("📄 1/1 • Active Task", callback_data="queue+-1")],
+            [btn("🔄 Refresh", callback_data="queue+0", style="success")],
         ]
-    return [[btn("⬅️ Previous", callback_data=f"queue+{pos - 1}")]]
+    nav = []
+    if pos > 0:
+        nav.append(btn("⬅️ Prev", callback_data=f"queue+{pos - 1}", style="primary"))
+    nav.append(btn(f"📄 {pos + 1}/{size}", callback_data="queue+-1"))
+    if pos + 1 < size:
+        nav.append(btn("Next ➡️", callback_data=f"queue+{pos + 1}", style="primary"))
+    return [
+        nav,
+        [btn("🔄 Refresh", callback_data=f"queue+{pos}", style="success")],
+    ]
 
 
 async def queue_answer(client, callback_query):

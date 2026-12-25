@@ -1,6 +1,9 @@
+import asyncio
 import html
+import math
 import os
 import re
+import shutil
 import time
 
 from pyrogram import enums
@@ -11,8 +14,129 @@ from ..database.access_db import db
 from ..display_progress import TimeFormatter, humanbytes, progress_for_pyrogram
 from ..encoding import get_codec, get_duration, get_thumbnail, get_width_height
 from ..languages import extract_audio_languages
+from ..ui_style import bsc, sc
+from ..user_session import TWO_GB_LIMIT_BYTES, get_session_info, get_user_client
 
 _BOLD_TAG_RE = re.compile(r"</?(?:b|strong)\s*>", re.IGNORECASE)
+
+# Telegram Premium max upload is 4000 MiB; split anything >= 3950 MiB into ~3800 MiB lossless parts
+FOUR_GB_LIMIT_BYTES = 3950 * 1024 * 1024
+TARGET_SPLIT_4GB_BYTES = 3800 * 1024 * 1024
+TARGET_SPLIT_2GB_BYTES = 1900 * 1024 * 1024
+
+
+async def _resolve_upload_limit() -> tuple[int, int, str]:
+    """
+    Dynamically determine active Telegram upload limit:
+      - Premium User Session + Log/Dump Channel configured -> 4GB limit (split into ~3.8GB parts)
+      - Standard Bot / non-Premium session -> 2GB limit (split into ~1.9GB parts)
+    """
+    targets = await _get_target_channels()
+    sess_info = await get_session_info()
+    if sess_info.get("has_saved") and targets:
+        uc = await get_user_client()
+        if uc is not None:
+            sess_info = await get_session_info()
+            if sess_info.get("is_premium"):
+                return FOUR_GB_LIMIT_BYTES, TARGET_SPLIT_4GB_BYTES, "4GB"
+    return TWO_GB_LIMIT_BYTES, TARGET_SPLIT_2GB_BYTES, "2GB"
+
+
+async def _split_large_file_lossless(
+    file_path: str,
+    msg,
+    target_part_bytes: int = TARGET_SPLIT_4GB_BYTES,
+    limit_label: str = "4GB",
+) -> list[str]:
+    """
+    Losslessly split any file exceeding the active upload limit (2GB or 4GB) into playable parts named:
+      {original_name} -part 01.ext, {original_name} -part 02.ext, ...
+    Strictly uses FFmpeg -c copy (zero re-encoding); falls back to binary chunk split for non-video files.
+    """
+    file_size = os.path.getsize(file_path)
+    n_parts = max(2, math.ceil(file_size / target_part_bytes))
+    parent_dir = os.path.dirname(os.path.abspath(file_path))
+    split_dir = os.path.join(parent_dir, f"split_{int(time.time())}")
+    os.makedirs(split_dir, exist_ok=True)
+
+    base, ext = os.path.splitext(os.path.basename(file_path))
+    ext = ext or ".mkv"
+    total_dur = get_duration(file_path) or 0
+
+    try:
+        await msg.edit_text(
+            f"╭── {bsc(f'✂️ {BOT_NAME} • SPLITTING >{limit_label} LIMIT')}\n"
+            f"│ ▸ {sc('File')}: <code>{html.escape(os.path.basename(file_path)[:60])}</code>\n"
+            f"│ ▸ {sc('Total Size')}: <code>{humanbytes(file_size)}</code>  •  {sc('Parts')}: <code>{n_parts}</code>\n"
+            f"│ ▸ {sc('Limit')}: <code>{limit_label}</code>  •  {sc('Mode')}: <code>Lossless Stream Copy</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+    except Exception:
+        pass
+
+    parts = []
+    if total_dur > 0:
+        seg_dur = total_dur / float(n_parts)
+        for idx in range(1, n_parts + 1):
+            start_s = seg_dur * (idx - 1)
+            part_name = f"{base} -part {idx:02d}{ext}"
+            part_path = os.path.join(split_dir, part_name)
+            cmd = [
+                "ffmpeg", "-hide_banner", "-y",
+                "-ss", f"{start_s:.3f}",
+            ]
+            if idx < n_parts:
+                cmd += ["-t", f"{seg_dur:.3f}"]
+            cmd += [
+                "-i", file_path,
+                "-map", "0",
+                "-c", "copy",
+                "-avoid_negative_ts", "make_zero",
+                part_path,
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            if proc.returncode == 0 and os.path.isfile(part_path) and os.path.getsize(part_path) > 0:
+                parts.append(part_path)
+            else:
+                # If FFmpeg segment split fails on any part, clean up and fall back to binary split
+                shutil.rmtree(split_dir, ignore_errors=True)
+                os.makedirs(split_dir, exist_ok=True)
+                parts = []
+                break
+
+    if not parts:
+        # Clean binary split fallback for non-video >4GB archives/documents
+        chunk_size = target_part_bytes
+        buf_size = 8 * 1024 * 1024
+        with open(file_path, "rb") as src_f:
+            idx = 1
+            while True:
+                part_name = f"{base} -part {idx:02d}{ext}"
+                part_path = os.path.join(split_dir, part_name)
+                written = 0
+                with open(part_path, "wb") as dst_f:
+                    while written < chunk_size:
+                        to_read = min(buf_size, chunk_size - written)
+                        chunk = src_f.read(to_read)
+                        if not chunk:
+                            break
+                        dst_f.write(chunk)
+                        written += len(chunk)
+                if written == 0:
+                    try:
+                        os.remove(part_path)
+                    except OSError:
+                        pass
+                    break
+                parts.append(part_path)
+                idx += 1
+
+    return parts
 
 
 def _safe_html_truncate(text: str, limit: int) -> str:
@@ -124,7 +248,54 @@ async def _build_upload_caption(user_id: int, new_file: str, filename: str, dura
     return _safe_html_truncate(caption, 1024), enums.ParseMode.HTML
 
 
-async def upload_to_tg(new_file, message, msg):
+async def upload_to_tg(new_file, message, msg, _allow_split: bool = True):
+    file_size_check = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
+    if _allow_split and file_size_check >= TWO_GB_LIMIT_BYTES:
+        # If a User Session is saved but no Log/Dump channel is configured, report the channel error clearly
+        sess_info = await get_session_info()
+        targets = await _get_target_channels()
+        if sess_info.get("has_saved") and not targets:
+            err_text = (
+                f"╭── {bsc('❌ LOG / DUMP CHANNEL NOT CONFIGURED')}\n"
+                f"│ {sc('Cannot use 4GB User Session until a Log Channel or Dump Channel is configured!')}\n"
+                f"│ ▸ {sc('Open')} <code>/panel</code> → <b>{sc('Channels & Log')}</b> {sc('to add one first.')}\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+            )
+            try:
+                await msg.edit_text(err_text)
+            except Exception:
+                pass
+            raise RuntimeError(
+                "Log Channel or Dump Channel is not configured! Cannot use User Session until configured in /panel → Channels & Log."
+            )
+
+        active_limit, target_part_bytes, limit_label = await _resolve_upload_limit()
+        if file_size_check >= active_limit:
+            split_parts = await _split_large_file_lossless(
+                new_file, msg, target_part_bytes=target_part_bytes, limit_label=limit_label
+            )
+            split_dir = os.path.dirname(split_parts[0]) if split_parts else None
+            last_link = None
+            try:
+                for idx, part_path in enumerate(split_parts, 1):
+                    try:
+                        await msg.edit_text(
+                            f"📤 {bsc(f'UPLOADING PART {idx}/{len(split_parts)}')}\n"
+                            f"▸ <code>{html.escape(os.path.basename(part_path)[:65])}</code>"
+                        )
+                    except Exception:
+                        pass
+                    last_link = await upload_to_tg(part_path, message, msg, _allow_split=False)
+                    if os.path.isfile(part_path):
+                        try:
+                            os.remove(part_path)
+                        except OSError:
+                            pass
+            finally:
+                if split_dir and os.path.isdir(split_dir):
+                    shutil.rmtree(split_dir, ignore_errors=True)
+            return last_link
+
     c_time = time.time()
     filename = os.path.basename(new_file)
     duration = get_duration(new_file) or 0
@@ -148,7 +319,24 @@ async def upload_to_tg(new_file, message, msg):
     width, height = get_width_height(new_file)
     caption, parse_mode = await _build_upload_caption(user_id, new_file, filename, duration, width, height)
 
-    if await db.get_upload_as_doc(user_id) is True:
+    as_doc = await db.get_upload_as_doc(user_id) is True
+    file_size = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
+
+    if file_size >= TWO_GB_LIMIT_BYTES:
+        link = await _upload_large_via_user_session(
+            message=message,
+            msg=msg,
+            new_file=new_file,
+            caption=caption,
+            c_time=c_time,
+            thumb=thumb,
+            duration=duration,
+            width=width,
+            height=height,
+            parse_mode=parse_mode,
+            as_doc=as_doc,
+        )
+    elif as_doc:
         link = await upload_doc(message, msg, c_time, caption, new_file, thumb=thumb, parse_mode=parse_mode)
     else:
         link = await upload_video(
@@ -264,3 +452,127 @@ async def upload_doc(message, msg, c_time, caption, new_file, thumb=None, parse_
                 LOGGER.warning(f"Could not post uploaded document to channel {chat_id}: {e}")
 
     return resp.link if resp else None
+
+
+async def _upload_large_via_user_session(
+    message,
+    msg,
+    new_file,
+    caption,
+    c_time,
+    thumb,
+    duration,
+    width,
+    height,
+    parse_mode=enums.ParseMode.DISABLED,
+    as_doc=False,
+):
+    """
+    Max-speed cbgram User Session upload pipeline for files > 2GB (up to 4GB):
+    1. Upload directly to Log Channel (or first Dump Channel) using cbgram User Session.
+    2. Copy the uploaded message from that channel directly to the user's DM / origin chat via Bot.
+    3. Copy to any additional Dump Channels if configured.
+    """
+    targets = await _get_target_channels()
+    if not targets:
+        err_text = (
+            f"╭── {bsc('❌ LOG / DUMP CHANNEL NOT CONFIGURED')}\n"
+            f"│ {sc('Cannot use 4GB User Session until a Log Channel or Dump Channel is configured!')}\n"
+            f"│ ▸ {sc('Open')} <code>/panel</code> → <b>{sc('Channels & Log')}</b> {sc('to add one first.')}\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        try:
+            await msg.edit_text(err_text)
+        except Exception:
+            pass
+        raise RuntimeError(
+            "Log Channel or Dump Channel is not configured! Cannot use User Session until configured in /panel → Channels & Log."
+        )
+
+    user_client = await get_user_client()
+    if user_client is None:
+        err_text = (
+            f"╭── {bsc('❌ USER SESSION (4GB) NOT CONFIGURED')}\n"
+            f"│ {sc('File is larger than 2GB! Set a Telegram Premium User Session String in')} <code>/panel</code> → <b>{sc('User Session (4GB)')}</b>.\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        try:
+            await msg.edit_text(err_text)
+        except Exception:
+            pass
+        raise RuntimeError(
+            "File is larger than 2GB! Please set a Telegram Premium User Session String in /panel → User Session (4GB)."
+        )
+
+    primary_channel = targets[0]
+    label = "🚀 Uploading >2GB Doc (4GB Session)..." if as_doc else "🚀 Uploading >2GB Video (4GB Session)..."
+
+    async def _send_to_channel(cap_text, pmode):
+        if as_doc:
+            return await user_client.send_document(
+                chat_id=primary_channel,
+                document=new_file,
+                thumb=thumb,
+                caption=cap_text,
+                parse_mode=pmode,
+                progress=progress_for_pyrogram,
+                progress_args=(label, msg, c_time),
+            )
+        return await user_client.send_video(
+            chat_id=primary_channel,
+            video=new_file,
+            supports_streaming=True,
+            parse_mode=pmode,
+            caption=cap_text,
+            thumb=thumb,
+            duration=duration,
+            width=width,
+            height=height,
+            progress=progress_for_pyrogram,
+            progress_args=(label, msg, c_time),
+        )
+
+    try:
+        uploaded = await _send_to_channel(caption, parse_mode)
+    except BadRequest as e:
+        if "ENTITY" in str(e).upper() or "PARSE" in str(e).upper():
+            plain_cap = re.sub(r"<[^>]+>", "", caption)[:1024]
+            uploaded = await _send_to_channel(plain_cap, enums.ParseMode.DISABLED)
+        else:
+            raise
+
+    if not uploaded:
+        raise RuntimeError("User Session upload returned empty response.")
+
+    # Step 2: Copy from Log/Dump channel straight into the user's DM / chat via Bot
+    user_copy = None
+    if message.chat.id != primary_channel:
+        try:
+            user_copy = await app.copy_message(
+                chat_id=message.chat.id,
+                from_chat_id=primary_channel,
+                message_id=uploaded.id,
+                reply_to_message_id=message.id,
+            )
+        except Exception as e:
+            LOGGER.warning(f"Bot copy_message to user chat {message.chat.id} failed, retrying without reply_to: {e}")
+            user_copy = await app.copy_message(
+                chat_id=message.chat.id,
+                from_chat_id=primary_channel,
+                message_id=uploaded.id,
+            )
+
+    # Step 3: Copy to any remaining dump channels
+    for extra_ch in targets[1:]:
+        if extra_ch in (primary_channel, message.chat.id):
+            continue
+        try:
+            await app.copy_message(
+                chat_id=extra_ch,
+                from_chat_id=primary_channel,
+                message_id=uploaded.id,
+            )
+        except Exception as e:
+            LOGGER.warning(f"Could not copy >2GB upload to extra channel {extra_ch}: {e}")
+
+    return (user_copy.link if user_copy else None) or uploaded.link

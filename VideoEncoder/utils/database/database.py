@@ -429,6 +429,20 @@ class Database:
             {"id": "panel_config"}, {"$set": {"custom_watermark": val}}, upsert=True
         )
 
+    # User Session String (for >2GB / up to 4GB cbgram uploads)
+    async def get_session_string(self):
+        doc = await self.col2.find_one({"id": "panel_config"})
+        if not doc:
+            return None
+        val = doc.get("session_string", None)
+        return str(val).strip() if val else None
+
+    async def set_session_string(self, session_str):
+        val = str(session_str).strip() if session_str else None
+        await self.col2.update_one(
+            {"id": "panel_config"}, {"$set": {"session_string": val}}, upsert=True
+        )
+
     # Per-User Manual Metadata, Watermark & Caption
     async def set_user_metadata(self, id, text):
         val = str(text).strip() if text else None
@@ -461,50 +475,193 @@ class Database:
         user = await self._get_user(id)
         return user.get("user_caption", None)
 
-    # Full Per-User Settings Backup & Import
+    # Full Per-User Settings Backup & Import (ALL 29 fields — zero skipped)
     BACKUP_FIELDS = (
         "extensions", "hevc", "aspect", "cabac", "reframe", "tune", "frame",
         "audio", "sample", "bitrate", "bits", "channels", "drive", "preset",
         "metadata", "hardsub", "watermark", "subtitles", "resolution",
         "upload_as_doc", "crf", "resize", "thumbnail", "motion_watermark",
         "motion_opacity", "user_metadata", "user_watermark", "user_caption",
+        "caption_bold",
     )
 
-    async def export_user_settings(self, id) -> dict:
+    _BOOL_FIELDS = frozenset((
+        "hevc", "aspect", "cabac", "tune", "bits", "drive", "metadata",
+        "hardsub", "watermark", "subtitles", "upload_as_doc", "resize",
+        "motion_watermark", "caption_bold",
+    ))
+
+    _OPTIONAL_STR_FIELDS = frozenset((
+        "thumbnail", "user_metadata", "user_watermark", "user_caption",
+    ))
+
+    @staticmethod
+    def _coerce_bool(val, default: bool) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("true", "1", "yes", "on", "enabled"):
+                return True
+            if low in ("false", "0", "no", "off", "disabled", ""):
+                return False
+        return bool(default)
+
+    async def export_user_settings(
+        self,
+        id,
+        thumbnail_b64: str = None,
+        thumbnail_ext: str = "jpg",
+        include_panel: bool = False,
+    ) -> dict:
         user = await self._get_user(id)
         defaults = self.new_user(id)
         settings_payload = {}
         for field in self.BACKUP_FIELDS:
-            settings_payload[field] = user.get(field, defaults.get(field))
-        return {
+            val = user.get(field, defaults.get(field))
+            if field in self._BOOL_FIELDS:
+                val = self._coerce_bool(val, defaults.get(field, False))
+            elif field == "crf":
+                try:
+                    val = max(0, min(51, int(val)))
+                except Exception:
+                    val = defaults["crf"]
+            settings_payload[field] = val
+
+        backup = {
             "brand": "ALONEKINGSTAR",
-            "version": 1,
+            "version": 2,
             "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
+            "total_fields": len(self.BACKUP_FIELDS),
             "settings": settings_payload,
+            "thumbnail_data": (
+                {
+                    "encoding": "base64",
+                    "ext": (thumbnail_ext or "jpg").lstrip("."),
+                    "data": thumbnail_b64,
+                }
+                if thumbnail_b64
+                else None
+            ),
         }
 
-    async def import_user_settings(self, id, payload: dict) -> int:
+        if include_panel:
+            backup["panel_config"] = {
+                "log_channel": await self.get_log_channel(),
+                "dump_channels": await self.get_channels_list(),
+                "auto_forward": await self.get_auto_forward(),
+                "public_mode": await self.get_public_mode(),
+                "custom_metadata": await self.get_custom_metadata(),
+                "custom_watermark": await self.get_custom_watermark(),
+                "auth_chats": await self.get_chat(),
+                "sudo_users": await self.get_sudo(),
+                "session_string": await self.get_session_string(),
+            }
+
+        return backup
+
+    async def import_user_settings(
+        self,
+        id,
+        payload: dict,
+        allow_panel: bool = False,
+        resolved_thumbnail_id=None,
+        has_resolved_thumbnail: bool = False,
+    ) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("Invalid backup format: root must be a JSON object.")
         raw_settings = payload.get("settings", payload)
         if not isinstance(raw_settings, dict):
             raise ValueError("Invalid backup format: 'settings' must be a JSON object.")
 
+        matched_keys = [f for f in self.BACKUP_FIELDS if f in raw_settings]
+        if not matched_keys and not has_resolved_thumbnail:
+            raise ValueError("No valid settings fields found in backup file.")
+
         defaults = self.new_user(id)
         updates = {}
         for field in self.BACKUP_FIELDS:
             if field in raw_settings:
                 val = raw_settings[field]
-                if field == "crf":
+                if field in self._BOOL_FIELDS:
+                    val = self._coerce_bool(val, defaults.get(field, False))
+                elif field == "crf":
                     try:
                         val = max(0, min(51, int(val)))
                     except Exception:
                         val = defaults["crf"]
+                elif field in self._OPTIONAL_STR_FIELDS:
+                    if val is None:
+                        val = None
+                    else:
+                        sval = str(val).strip()
+                        val = sval if sval else None
+                else:
+                    if val is None or str(val).strip() == "":
+                        val = defaults[field]
+                    else:
+                        val = str(val).strip()
                 updates[field] = val
+            else:
+                updates[field] = defaults[field]
 
-        if not updates:
-            raise ValueError("No valid settings fields found in backup file.")
+        if has_resolved_thumbnail:
+            updates["thumbnail"] = resolved_thumbnail_id
 
         await self._get_user(id)
         await self.col.update_one({"id": int(id)}, {"$set": updates}, upsert=True)
-        return len(updates)
+
+        panel_restored = 0
+        raw_panel = payload.get("panel_config")
+        if allow_panel and isinstance(raw_panel, dict):
+            if "log_channel" in raw_panel:
+                lc = raw_panel["log_channel"]
+                await self.set_log_channel(int(lc) if lc is not None and str(lc).strip() != "" else None)
+                panel_restored += 1
+            if "dump_channels" in raw_panel and isinstance(raw_panel["dump_channels"], list):
+                cleaned_channels = []
+                seen_ids = set()
+                for ch in raw_panel["dump_channels"]:
+                    if isinstance(ch, dict) and ch.get("id") is not None:
+                        try:
+                            cid = int(ch["id"])
+                        except Exception:
+                            continue
+                        if cid not in seen_ids:
+                            seen_ids.add(cid)
+                            cleaned_channels.append({"id": cid, "title": str(ch.get("title") or cid)})
+                await self.col2.update_one(
+                    {"id": "panel_config"}, {"$set": {"dump_channels": cleaned_channels}}, upsert=True
+                )
+                panel_restored += 1
+            if "auto_forward" in raw_panel:
+                await self.set_auto_forward(self._coerce_bool(raw_panel["auto_forward"], True))
+                panel_restored += 1
+            if "public_mode" in raw_panel:
+                await self.set_public_mode(self._coerce_bool(raw_panel["public_mode"], False))
+                panel_restored += 1
+            if "custom_metadata" in raw_panel:
+                await self.set_custom_metadata(raw_panel["custom_metadata"])
+                panel_restored += 1
+            if "custom_watermark" in raw_panel:
+                await self.set_custom_watermark(raw_panel["custom_watermark"])
+                panel_restored += 1
+            if "auth_chats" in raw_panel:
+                await self.set_chat(str(raw_panel["auth_chats"] or ""))
+                panel_restored += 1
+            if "sudo_users" in raw_panel:
+                await self.set_sudo(str(raw_panel["sudo_users"] or ""))
+                panel_restored += 1
+            if "session_string" in raw_panel:
+                await self.set_session_string(raw_panel["session_string"])
+                panel_restored += 1
+
+        return {
+            "restored_count": len(updates),
+            "total_fields": len(self.BACKUP_FIELDS),
+            "thumbnail_restored": bool(updates.get("thumbnail")),
+            "caption_bold": bool(updates.get("caption_bold")),
+            "panel_restored": panel_restored,
+        }

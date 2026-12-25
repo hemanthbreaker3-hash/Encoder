@@ -21,6 +21,7 @@ from . import (
     sudo_users,
 )
 from .utils.database.access_db import db
+from .utils.user_session import init_user_session_from_db, stop_user_session
 
 try:
     resolver = dns.resolver.Resolver(configure=True)
@@ -42,6 +43,7 @@ PLUGIN_MODULES = [
     "mytask",
     "queue",
     "thumbnail",
+    "media_tools",
     "upload",
     "speed_test",
     "pyexec",
@@ -58,6 +60,15 @@ BOT_COMMANDS = [
     BotCommand("af", "Reorder audio tracks & encode"),
     BotCommand("ddl", "Encode from Direct Link or Google Drive"),
     BotCommand("batch", "Batch encode archive or folder"),
+    BotCommand("mediainfo", "Inspect full technical MediaInfo of video/URL"),
+    BotCommand("trim", "Lossless trim/cut video by start & end timestamps"),
+    BotCommand("sample", "Generate fast preview sample clip (e.g. /sample 30)"),
+    BotCommand("ss", "Generate HD screenshots album or 3x3 contact sheet"),
+    BotCommand("extract", "Extract audio & subtitle tracks interactively"),
+    BotCommand("rename", "Fast lossless remux & rename with thumbnail/metadata"),
+    BotCommand("merge", "Merge multiple videos into one file (lossless/smart)"),
+    BotCommand("addsub", "Soft-mux .srt/.ass subtitle into video (lossless)"),
+    BotCommand("addaudio", "Add audio track into video with language tag"),
     BotCommand("settings", "Open interactive encoding settings"),
     BotCommand("vset", "View current encoding settings summary"),
     BotCommand("reset", "Reset your encoding settings to defaults"),
@@ -226,6 +237,9 @@ async def main():
     _runtime_info["username"] = me.username
     LOGGER.info(f"{BOT_NAME} Bot Started as @{me.username} (cbgram engine)! Owner IDs: {owner}")
 
+    # 2b. Initialize saved cbgram User Session (4GB uploads) if configured
+    await init_user_session_from_db()
+
     # 3. Register all commands in Telegram's bot command menu
     try:
         await app.set_bot_commands(BOT_COMMANDS)
@@ -243,6 +257,7 @@ async def main():
     try:
         await idle()
     finally:
+        await stop_user_session()
         await app.stop()
         if health_server:
             health_server.close()

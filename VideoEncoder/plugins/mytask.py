@@ -46,7 +46,7 @@ def _describe_queued_msg(msg) -> tuple:
     return name, mode_tag, q_str
 
 
-def _render_mytask(user_id: int, user_mention: str):
+def _render_mytask(user_id: int, user_mention: str, page: int = 0):
     active = get_active_task()
     total_global = len(data)
 
@@ -114,15 +114,19 @@ def _render_mytask(user_id: int, user_mention: str):
             "│",
         ])
 
+    per_page = 5
+    total_pages = max(1, (queued_count + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+
     if user_queued:
-        lines.append(f"│ {bsc(f'⏳ YOUR QUEUED TASKS ({queued_count})')}")
-        for pos, qm in user_queued[:8]:
+        start_i = page * per_page
+        page_lbl = f" • {sc('Page')} {page + 1}/{total_pages}" if total_pages > 1 else ""
+        lines.append(f"│ {bsc(f'⏳ YOUR QUEUED TASKS ({queued_count})')}{page_lbl}")
+        for pos, qm in user_queued[start_i : start_i + per_page]:
             qname, qmode, qres = _describe_queued_msg(qm)
             lines.append(
                 f"│ ▸ <code>#{pos}</code> <code>{html.escape(qname)}</code> ({qmode} • {html.escape(qres)})"
             )
-        if queued_count > 8:
-            lines.append(f"│ <i>... +{queued_count - 8} {sc('more in queue')}</i>")
         lines.append("│")
 
     lines.extend([
@@ -133,10 +137,22 @@ def _render_mytask(user_id: int, user_mention: str):
         f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
     ])
 
-    row1 = [btn("🔄 Refresh", callback_data=f"mytask:refresh:{user_id}")]
+    rows = []
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(btn("⬅️ Prev", callback_data=f"mytask:page:{user_id}:{page - 1}", style="primary"))
+        nav.append(btn(f"📄 {page + 1}/{total_pages}", callback_data=f"mytask:noop:{user_id}"))
+        if page + 1 < total_pages:
+            nav.append(btn("Next ➡️", callback_data=f"mytask:page:{user_id}:{page + 1}", style="primary"))
+        rows.append(nav)
+
+    row1 = [btn("🔄 Refresh", callback_data=f"mytask:refresh:{user_id}:{page}")]
     if user_has_active:
         row1.append(btn("🛑 Cancel Task", callback_data="cancel"))
-    markup = InlineKeyboardMarkup([row1, [btn("❌ Close", callback_data="closeMeh")]])
+    rows.append(row1)
+    rows.append([btn("❌ Close", callback_data="closeMeh")])
+    markup = InlineKeyboardMarkup(rows)
     return "\n".join(lines), markup
 
 
@@ -155,11 +171,16 @@ async def mytask_command(client, message):
 @app.on_callback_query(filters.regex("^mytask:"), group=1)
 async def mytask_callbacks(client, cb: CallbackQuery):
     parts = cb.data.split(":")
+    sub_act = parts[1] if len(parts) > 1 else "refresh"
+    if sub_act == "noop":
+        await cb.answer()
+        return
     target_uid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else cb.from_user.id
+    page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
     if cb.from_user.id != target_uid:
         await cb.answer("Use /mytask to view your own tasks!", show_alert=True)
         return
-    text, markup = _render_mytask(cb.from_user.id, cb.from_user.mention)
+    text, markup = _render_mytask(cb.from_user.id, cb.from_user.mention, page=page)
     try:
         await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=markup)
         await cb.answer("🔄 Refreshed!")

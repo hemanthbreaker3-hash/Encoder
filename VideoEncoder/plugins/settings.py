@@ -1,3 +1,4 @@
+import base64
 import html
 import json
 import os
@@ -11,7 +12,7 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, memory_file
+from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, memory_file, owner, sudo_users
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat, output
@@ -21,6 +22,16 @@ from ..utils.ui_style import bsc, btn, sc
 # Pending per-user settings input state keyed by (chat_id, user_id)
 _user_set_state = {}
 _USET_TIMEOUT = 120
+
+
+async def _is_backup_admin(uid: int) -> bool:
+    if uid in owner or uid in sudo_users:
+        return True
+    try:
+        db_sudo = [x for x in (await db.get_sudo() or "").replace(",", " ").split() if x.strip()]
+        return str(uid) in db_sudo
+    except Exception:
+        return False
 
 
 @app.on_message(filters.command("reset"))
@@ -80,17 +91,69 @@ async def user_settings_callbacks(client: Client, cb: CallbackQuery):
             await OpenSettings(cb.message, user_id=uid)
 
         elif action == "backup":
-            payload = await db.export_user_settings(uid)
+            await cb.answer("📤 Exporting full backup (all settings + thumbnail)...")
+            thumb_id = await db.get_thumbnail(uid)
+            thumb_b64 = None
+            thumb_ext = "jpg"
+            thumb_kb = 0.0
+            thumb_status = "Not Set (Auto Frame)"
+
+            if thumb_id:
+                thumb_tmp = None
+                try:
+                    os.makedirs(download_dir, exist_ok=True)
+                    thumb_tmp = await client.download_media(
+                        thumb_id,
+                        file_name=os.path.join(download_dir, f"thumb_bak_{uid}_{int(time.time())}.jpg"),
+                    )
+                    if thumb_tmp and os.path.isfile(thumb_tmp):
+                        with open(thumb_tmp, "rb") as tf:
+                            raw_bytes = tf.read()
+                        if raw_bytes:
+                            thumb_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                            _, ext = os.path.splitext(thumb_tmp)
+                            thumb_ext = (ext.lstrip(".") or "jpg").lower()
+                            thumb_kb = len(raw_bytes) / 1024.0
+                            thumb_status = f"Embedded Image + ID ({thumb_kb:.1f} KB)"
+                        else:
+                            thumb_status = "File ID Only (Empty Image)"
+                    else:
+                        thumb_status = "File ID Only"
+                except Exception as te:
+                    LOGGER.warning(f"Backup thumbnail download failed for {uid}: {te}")
+                    thumb_status = "File ID Only (Download Unavailable)"
+                finally:
+                    if thumb_tmp and os.path.isfile(thumb_tmp):
+                        try:
+                            os.remove(thumb_tmp)
+                        except OSError:
+                            pass
+
+            is_admin = await _is_backup_admin(uid)
+            payload = await db.export_user_settings(
+                uid,
+                thumbnail_b64=thumb_b64,
+                thumbnail_ext=thumb_ext,
+                include_panel=is_admin,
+            )
             raw_json = json.dumps(payload, indent=2, ensure_ascii=False)
             fname = f"{BOT_NAME}_settings_{uid}.json"
             doc_file = memory_file(name=fname, contents=raw_json, bytes=True)
-            await cb.answer("📤 Exporting your settings backup...")
+            cap_bold_lbl = "Bold" if payload["settings"].get("caption_bold") else "Normal"
+            panel_line = (
+                f"│ ▸ {sc('Panel Config')}: <code>Included ({len(payload['panel_config'])} global items)</code>\n"
+                if is_admin and payload.get("panel_config")
+                else ""
+            )
             await cb.message.reply_document(
                 document=doc_file,
                 caption=(
-                    f"╭── {bsc(f'✦ {BOT_NAME} • SETTINGS BACKUP ✦')}\n"
+                    f"╭── {bsc(f'✦ {BOT_NAME} • FULL SETTINGS BACKUP ✦')}\n"
                     f"│ ▸ {sc('File')}: <code>{fname}</code>\n"
-                    f"│ ▸ {sc('Fields')}: <code>{len(payload['settings'])}</code> {sc('saved')}\n"
+                    f"│ ▸ {sc('Settings')}: <code>{len(payload['settings'])}/{len(db.BACKUP_FIELDS)}</code> ({sc('All Exported')})\n"
+                    f"│ ▸ {sc('Thumbnail')}: <code>{thumb_status}</code>\n"
+                    f"│ ▸ {sc('Caption Font')}: <code>{cap_bold_lbl}</code>\n"
+                    f"{panel_line}"
                     f"│ ▸ {sc('Restore')}: {sc('Open')} <code>/settings</code> → <b>{sc('Import Settings')}</b>\n"
                     f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
                 ),
@@ -151,9 +214,9 @@ async def user_settings_callbacks(client: Client, cb: CallbackQuery):
                     f"│ <i>{sc('Example')}:</i> <code>{BOT_HANDLE}</code>"
                 ),
                 "import": (
-                    f"╭── {bsc('📥 IMPORT SETTINGS BACKUP')}\n"
+                    f"╭── {bsc('📥 IMPORT FULL SETTINGS BACKUP')}\n"
                     f"│ {sc('Send your exported')} <code>.json</code> {sc('settings backup file now.')}\n"
-                    f"│ {sc('All video, audio, thumbnail, metadata, watermark & caption settings will be restored.')}"
+                    f"│ {sc('All 29 settings, custom thumbnail image, caption font, metadata & watermark will be restored.')}"
                 ),
             }
             _user_set_state[key] = {
@@ -251,26 +314,96 @@ async def user_settings_input_listener(client: Client, message: Message):
             if not message.document:
                 await message.reply_text(f"❌ {bsc('PLEASE UPLOAD A .JSON SETTINGS BACKUP FILE.')}")
                 return
+            os.makedirs(download_dir, exist_ok=True)
             tmp_path = await client.download_media(
                 message.document,
                 file_name=os.path.join(download_dir, f"import_{uid}_{int(time.time())}.json"),
             )
+            thumb_tmp = None
             try:
                 with open(tmp_path, "r", encoding="utf-8") as f:
                     payload = json.load(f)
-                restored_count = await db.import_user_settings(uid, payload)
+
+                raw_settings = payload.get("settings", payload) if isinstance(payload, dict) else {}
+                thumb_block = payload.get("thumbnail_data") if isinstance(payload, dict) else None
+                thumb_b64 = None
+                thumb_ext = "jpg"
+                if isinstance(thumb_block, dict) and thumb_block.get("data"):
+                    thumb_b64 = thumb_block.get("data")
+                    thumb_ext = (thumb_block.get("ext") or "jpg").lstrip(".").lower()
+                elif isinstance(payload, dict) and payload.get("thumbnail_b64"):
+                    thumb_b64 = payload.get("thumbnail_b64")
+
+                saved_thumb_id = raw_settings.get("thumbnail") if isinstance(raw_settings, dict) else None
+                resolved_thumb_id = None
+                has_resolved_thumb = False
+                thumb_status = "Not Set (Auto Frame)"
+
+                if thumb_b64:
+                    try:
+                        img_bytes = base64.b64decode(thumb_b64)
+                        if img_bytes:
+                            safe_ext = thumb_ext if thumb_ext in ("jpg", "jpeg", "png", "webp") else "jpg"
+                            thumb_tmp = os.path.join(
+                                download_dir, f"thumb_imp_{uid}_{int(time.time())}.{safe_ext}"
+                            )
+                            with open(thumb_tmp, "wb") as tf:
+                                tf.write(img_bytes)
+                            sent_thumb = await client.send_photo(
+                                chat_id=message.chat.id,
+                                photo=thumb_tmp,
+                                caption=(
+                                    f"🖼 {bsc('CUSTOM THUMBNAIL RESTORED FROM BACKUP')}\n"
+                                    f"<i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                                ),
+                            )
+                            if sent_thumb and sent_thumb.photo and sent_thumb.photo.file_id:
+                                resolved_thumb_id = sent_thumb.photo.file_id
+                                has_resolved_thumb = True
+                                thumb_status = "Restored from Embedded Image ✅"
+                    except Exception as te:
+                        LOGGER.warning(f"Embedded thumbnail restore failed for {uid}: {te}")
+
+                if not has_resolved_thumb:
+                    if saved_thumb_id:
+                        resolved_thumb_id = str(saved_thumb_id).strip() or None
+                        has_resolved_thumb = True
+                        thumb_status = "Restored (Telegram File ID)" if resolved_thumb_id else "Not Set (Auto Frame)"
+                    else:
+                        resolved_thumb_id = None
+                        has_resolved_thumb = True
+                        thumb_status = "Not Set (Auto Frame)"
+
+                is_admin = await _is_backup_admin(uid)
+                result = await db.import_user_settings(
+                    uid,
+                    payload,
+                    allow_panel=is_admin,
+                    resolved_thumbnail_id=resolved_thumb_id,
+                    has_resolved_thumbnail=has_resolved_thumb,
+                )
+                cap_bold_lbl = "Bold" if result["caption_bold"] else "Normal"
+                panel_line = (
+                    f"│ ▸ {sc('Panel Config')}: <code>{result['panel_restored']} global items restored</code>\n"
+                    if result["panel_restored"] > 0
+                    else ""
+                )
                 await message.reply_text(
-                    f"╭── {bsc('📥 SETTINGS IMPORTED SUCCESSFULLY!')}\n"
-                    f"│ ▸ {sc('Restored Fields')}: <code>{restored_count}</code>\n"
+                    f"╭── {bsc('📥 FULL SETTINGS IMPORTED SUCCESSFULLY!')}\n"
+                    f"│ ▸ {sc('Restored')}: <code>{result['restored_count']}/{result['total_fields']}</code> ({sc('All Fields')})\n"
+                    f"│ ▸ {sc('Thumbnail')}: <code>{thumb_status}</code>\n"
+                    f"│ ▸ {sc('Caption Font')}: <code>{cap_bold_lbl}</code>\n"
+                    f"{panel_line}"
                     f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
                 )
                 await OpenSettings(panel_msg, user_id=uid)
             finally:
-                if tmp_path and os.path.isfile(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+                for p in (tmp_path, thumb_tmp):
+                    if p and os.path.isfile(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
 
     except Exception as e:
         await message.reply_text(f"❌ {bsc('FAILED TO PROCESS SETTING')}: <code>{html.escape(str(e))}</code>")
