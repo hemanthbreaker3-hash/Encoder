@@ -4,7 +4,6 @@ import os
 import re
 import time
 import traceback
-from urllib.parse import unquote_plus
 
 from pyrogram.errors.exceptions.bad_request_400 import (
     MessageIdInvalid,
@@ -24,7 +23,7 @@ from .helper import (
     handle_extract,
     handle_url,
 )
-from .task_tracker import clear_task, start_task, update_task
+from .task_tracker import clear_task, start_task
 from .ui_style import bsc, sc
 from .uploads.drive import _get_file_id
 from .uploads.drive.download import Downloader
@@ -77,15 +76,19 @@ async def handle_tasks(message, mode):
             or (message.reply_to_message.document.file_name if (message.reply_to_message and message.reply_to_message.document) else None)
             or (message.video.file_name if message.video else None)
             or (message.document.file_name if message.document else None)
-            or (os.path.basename(_p["url"].split("?")[0]) if _p.get("url") else "Media Task")
+            or ("Fetching link filename..." if _p.get("url") else "Media Task")
         )
+        _q_str = ",".join(f"{q}p" if q and q != "OG" else "Source" for q in _p["qualities"])
+        if _p.get("codec"):
+            _c_disp = "H.265" if _p["codec"] == "h265" else "H.264"
+            _q_str = f"{_q_str} • {_c_disp}"
         start_task(
             user_id=message.from_user.id if message.from_user else 0,
             chat_id=message.chat.id if message.chat else 0,
             filename=_init_name,
             stage="Downloading",
             mode=_p["mode"],
-            quality=",".join(f"{q}p" if q and q != "OG" else "Source" for q in _p["qualities"]),
+            quality=_q_str,
         )
         msg = await message.reply_text(f"💠 {bsc(f'{BOT_NAME} • INITIALIZING DOWNLOAD...')}")
         if mode == "tg":
@@ -130,6 +133,7 @@ async def tg_task(message, msg):
         mode=parsed["mode"],
         qualities=parsed["qualities"],
         custom_name=parsed["custom_name"],
+        codec_override=parsed["codec"],
     )
 
 
@@ -182,6 +186,7 @@ async def af_task(message, msg):
         mode=parsed["mode"],
         qualities=parsed["qualities"],
         custom_name=parsed["custom_name"],
+        codec_override=parsed["codec"],
     )
 
 
@@ -198,6 +203,7 @@ async def url_task(message, msg):
         mode=parsed["mode"],
         qualities=parsed["qualities"],
         custom_name=parsed["custom_name"],
+        codec_override=parsed["codec"],
     )
 
 
@@ -240,6 +246,7 @@ async def batch_task(message, msg):
                     msg_,
                     mode=parsed["mode"],
                     qualities=parsed["qualities"],
+                    codec_override=parsed["codec"],
                 )
             except Exception as e:
                 await msg_.edit(f"❌ {bsc('FAILED')}: <code>{html.escape(str(e))}</code>\n<i>{sc('Continuing batch...')}</i>")
@@ -294,7 +301,6 @@ async def handle_download_url(message, msg, batch, parsed=None):
     custom_file_name = parsed.get("custom_name") if not batch else None
 
     if not url:
-        # Fallback if user passed a bare link without http scheme
         raw_parts = (message.text or message.caption or "").split(None, 1)
         if len(raw_parts) > 1:
             candidate = raw_parts[1].strip().split()[0]
@@ -305,31 +311,29 @@ async def handle_download_url(message, msg, batch, parsed=None):
         await msg.edit(f"❌ {bsc('NO VALID URL FOUND IN COMMAND.')}")
         return None
 
-    downloader_drive = None
     if "drive.google.com" in url:
         file_id = _get_file_id(url)
         downloader_drive = Downloader()
         if not custom_file_name:
             custom_file_name = downloader_drive.name(file_id)
-    else:
-        direct = direct_link_generator(url)
-        if direct:
-            url = direct
-        if not custom_file_name:
-            custom_file_name = unquote_plus(os.path.basename(url.split("?")[0]))
-
-    custom_file_name = _sanitize_filename(custom_file_name)
-    if not custom_file_name:
-        custom_file_name = f"video_{int(time.time())}.mkv"
-
-    filepath = os.path.join(download_dir, custom_file_name)
-    if "drive.google.com" in url:
-        if downloader_drive is None:
-            downloader_drive = Downloader()
+        custom_file_name = _sanitize_filename(custom_file_name) or f"video_{int(time.time())}.mkv"
+        filepath = os.path.join(download_dir, custom_file_name)
         await downloader_drive.handle_drive(msg, url, custom_file_name, batch)
-    else:
-        filepath = await handle_url(url, filepath, msg)
-    return filepath
+        return filepath
+
+    direct = direct_link_generator(url)
+    if direct:
+        url = direct
+
+    # If the user explicitly supplied a custom filename (-n or |), save under that name;
+    # otherwise let aria2c natively fetch the real server filename via Content-Disposition / redirects.
+    if custom_file_name:
+        clean_custom = _sanitize_filename(custom_file_name) or f"video_{int(time.time())}.mkv"
+        filepath = os.path.join(download_dir, clean_custom)
+        return await handle_url(url, filepath, msg, auto_name=False)
+
+    dl_subdir = os.path.join(download_dir, f"aria2_{int(time.time() * 1000)}")
+    return await handle_url(url, dl_subdir, msg, auto_name=True)
 
 
 async def handle_tg_down(message, msg, mode="no_reply"):

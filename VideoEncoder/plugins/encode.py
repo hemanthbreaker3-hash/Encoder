@@ -47,9 +47,9 @@ async def encode_video(client, message):
         await message.reply(
             f"╭── {bsc('⚠️ NO MEDIA FOUND!')}\n"
             f"│ {sc('Reply to a video/document or pass a URL with')} <code>/dl</code>.\n"
-            f"│ ▸ {sc('Encode')}: <code>/dl -en 480p,720p</code>\n"
-            f"│ ▸ {sc('Compress')}: <code>/dl -cm 480p,720p</code>\n"
-            f"│ ▸ {sc('Rename')}: <code>/dl -en 720p -n My Movie.mkv</code>\n"
+            f"│ ▸ {sc('Encode')}: <code>/dl -en 480p,720p -h.265</code>\n"
+            f"│ ▸ {sc('Compress')}: <code>/dl -cm 480p,720p -h.264</code>\n"
+            f"│ ▸ {sc('Rename')}: <code>/dl -en 720p -h.265 -n My Movie.mkv</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
@@ -72,8 +72,9 @@ async def quick_encode(client, message):
     if not _has_tg_media(message):
         await message.reply(
             f"╭── {bsc('🎬 ENCODE COMMAND USAGE')}\n"
-            f"│ ▸ {sc('Reply to video')}: <code>/en 480p</code> {sc('or')} <code>/en 480p,720p,1080p</code>\n"
-            f"│ ▸ {sc('Direct URL')}: <code>/en https://link/video.mkv 480p,720p</code>\n"
+            f"│ ▸ {sc('Reply to video')}: <code>/en 480p,720p -h.265</code>\n"
+            f"│ ▸ {sc('Direct URL')}: <code>/en https://link/video.mkv 480p,720p -h.264</code>\n"
+            f"│ ▸ {sc('Custom Name')}: <code>/en 720p -h.265 -n My Video.mkv</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
@@ -96,8 +97,9 @@ async def quick_compress(client, message):
     if not _has_tg_media(message):
         await message.reply(
             f"╭── {bsc('🗜 COMPRESS COMMAND USAGE')}\n"
-            f"│ ▸ {sc('Reply to video')}: <code>/cm 480p</code> {sc('or')} <code>/cm 480p,720p</code>\n"
-            f"│ ▸ {sc('Direct URL')}: <code>/cm https://link/video.mkv 480p,720p</code>\n"
+            f"│ ▸ {sc('Reply to video')}: <code>/cm 480p,720p -h.265</code>\n"
+            f"│ ▸ {sc('Direct URL')}: <code>/cm https://link/video.mkv 480p,720p -h.264</code>\n"
+            f"│ ▸ {sc('Custom Name')}: <code>/cm 480p -h.264 -n Small.mkv</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
@@ -116,7 +118,7 @@ async def audio_features(client, message):
         await message.reply(
             f"╭── {bsc('⚠️ NO MEDIA FOUND!')}\n"
             f"│ {sc('Reply to a multi-audio video/document with')} <code>/af</code>.\n"
-            f"│ ▸ {sc('Optional flags')}: <code>/af -en 480p,720p</code> {sc('or')} <code>/af -cm 720p</code>\n"
+            f"│ ▸ {sc('Optional flags')}: <code>/af -en 480p,720p -h.265</code> {sc('or')} <code>/af -cm 720p -h.264</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
@@ -136,8 +138,8 @@ async def url_encode(client, message):
         await message.reply_text(
             f"╭── {bsc('🔗 DIRECT LINK ENCODE USAGE')}\n"
             f"│ ▸ <code>/ddl [url] | [optional_name]</code>\n"
-            f"│ ▸ <code>/ddl [url] -en 480p,720p</code>\n"
-            f"│ ▸ <code>/ddl [url] -cm 480p,720p</code>\n"
+            f"│ ▸ <code>/ddl [url] -en 480p,720p -h.265</code>\n"
+            f"│ ▸ <code>/ddl [url] -cm 480p,720p -h.264 -n Custom.mkv</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
@@ -158,8 +160,8 @@ async def batch_encode(client, message):
     if not has_url and not has_reply_doc:
         await message.reply_text(
             f"╭── {bsc('📦 BATCH ENCODE USAGE')}\n"
-            f"│ ▸ <code>/batch [url] [-en/-cm 480p,720p]</code>\n"
-            f"│ ▸ {sc('Or reply to an archive with')} <code>/batch -cm 480p,720p</code>\n"
+            f"│ ▸ <code>/batch [url] [-en/-cm 480p,720p] [-h.264/-h.265]</code>\n"
+            f"│ ▸ {sc('Or reply to an archive with')} <code>/batch -cm 480p,720p -h.265</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return

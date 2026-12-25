@@ -15,7 +15,7 @@ from .. import BOT_HANDLE, BOT_NAME, LOGGER, download_dir, encode_dir
 from .cmd_parser import KNOWN_VIDEO_EXTS, sanitize_filename
 from .database.access_db import db
 from .display_progress import TimeFormatter, humanbytes
-from .task_tracker import update_task
+from .task_tracker import progress_buttons, render_live_progress_card, update_task
 from .ui_style import bsc, btn, sc
 
 _FIXED_ASPECT_SCALES = {
@@ -134,6 +134,7 @@ async def encode(
     pass_info=None,
     custom_name=None,
     multi_quality=False,
+    codec_override=None,
 ):
     global LAST_ENCODE_ERROR
     LAST_ENCODE_ERROR = ""
@@ -188,8 +189,13 @@ async def encode(
     else:
         LOGGER.info(f"{'Compressing' if is_compress else 'Encoding'} ({r_effective}): {filepath} -> {output_filepath}")
 
-    # Video Codec & Bits (Compress mode uses HEVC libx265 for stronger size reduction)
-    x265 = True if is_compress else await db.get_hevc(user_id)
+    # Video Codec & Bits (-h.264 / -h.265 override takes priority over /settings & -cm default)
+    if codec_override == "h265":
+        x265 = True
+    elif codec_override == "h264":
+        x265 = False
+    else:
+        x265 = True if is_compress else await db.get_hevc(user_id)
     b_10bit = await db.get_bits(user_id)
     codec_label = "H.265" if x265 else "H.264"
     cmd_args = []
@@ -696,15 +702,16 @@ async def handle_progress(
         proc_str = TimeFormatter(elapsed_media) if elapsed_media > 0 else "0s"
         tot_str = TimeFormatter(total_time) if total_time else "Unknown"
 
-        # Always keep /mytask live telemetry up to date
+        # Always keep /mytask and Refresh live telemetry up to date
         update_task(
             stage="Compressing" if mode_label == "COMPRESSING" else "Encoding",
-            quality=f"{quality_label} ({codec_label})",
+            quality=f"{quality_label} • {codec_label}",
             pass_info=pass_info,
             percent=percentage,
             speed=speed_str,
             processed=proc_str,
             total=tot_str,
+            out_size=out_size_str,
             elapsed=elapsed_wall,
             eta=eta,
         )
@@ -713,25 +720,18 @@ async def handle_progress(
         should_edit = (v.strip() == "end") or (last_edit == 0.0) or ((now - last_edit) >= 3.5)
         if should_edit:
             last_edit = now
-            stats = (
+            stats = render_live_progress_card() or (
                 f"╭── {bsc(f'🎬 {BOT_NAME} • {mode_label}{hdr_pass}')}\n"
-                f"│ [{bar}] <code>{percentage:.1f}%</code>\n"
-                f"│ ▸ {sc('Quality')}: <code>{quality_label}</code> ({codec_label})  •  {sc('Speed')}: <code>{speed_str}</code>\n"
-                f"│ ▸ {sc('Time')}: <code>{proc_str}</code> / <code>{tot_str}</code>  •  {sc('Size')}: <code>{out_size_str}</code>\n"
+                f"│ ▓ [{bar}] <code>{percentage:.1f}%</code>\n"
+                f"│ ▸ {sc('Target')}: <code>{quality_label} • {codec_label}</code>  •  {sc('Speed')}: <code>{speed_str}</code>\n"
+                f"│ ▸ {sc('Progress')}: <code>{proc_str}</code> / <code>{tot_str}</code>  •  {sc('Output')}: <code>{out_size_str}</code>\n"
                 f"│ ▸ {sc('Elapsed')}: <code>{elapsed_wall}</code>  •  {sc('ETA')}: <code>{eta}</code>\n"
                 f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
             )
             try:
                 await msg.edit(
                     text=stats,
-                    reply_markup=InlineKeyboardMarkup(
-                        [
-                            [
-                                btn("🛑 Cancel", callback_data="cancel"),
-                                btn("📊 Stats", callback_data="stats"),
-                            ]
-                        ]
-                    ),
+                    reply_markup=progress_buttons(),
                 )
             except FloodWait as fw:
                 last_edit = now + float(getattr(fw, "value", 5))

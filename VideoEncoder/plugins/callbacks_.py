@@ -4,12 +4,15 @@ import os
 import signal
 
 from pyrogram import Client, enums, filters
+from pyrogram.errors import MessageNotModified
 from pyrogram.types import CallbackQuery
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, log, owner, sudo_users
 from ..plugins.queue import queue_answer
 from ..utils.database.access_db import db
 from ..utils.settings import AudioSettings, ExtraSettings, OpenSettings, VideoSettings
+from ..utils.task_tracker import progress_buttons, render_live_progress_card
+from ..utils.ui_style import bsc, sc
 from ..video_utils.audio_selector import sessions
 from .start import showw_status
 
@@ -317,7 +320,11 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
 
                 await cb.answer("🛑 Encoding cancelled!", show_alert=False)
                 try:
-                    await cb.message.edit_text(f"<b>🛑 Process Cancelled</b>\n<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>")
+                    await cb.message.edit_text(
+                        f"╭── {bsc('🛑 PROCESS CANCELLED')}\n"
+                        f"│ ▸ {sc('Task stopped and temporary files cleaned.')}\n"
+                        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                    )
                 except Exception:
                     pass
 
@@ -338,6 +345,24 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
                         pass
             except FileNotFoundError:
                 await cb.answer("Nothing to cancel or process already finished!", show_alert=True)
+
+        # Live Refresh for normal progress bar
+        elif cb.data == "progress_refresh":
+            live_text = render_live_progress_card()
+            if not live_text:
+                await cb.answer("✅ No active task running right now!", show_alert=False)
+                return
+            try:
+                await cb.message.edit_text(
+                    text=live_text,
+                    reply_markup=progress_buttons(),
+                )
+                await cb.answer("🔄 Progress refreshed!", show_alert=False)
+            except MessageNotModified:
+                await cb.answer("🔄 Already up to date!", show_alert=False)
+            except Exception as ref_err:
+                LOGGER.debug(f"progress_refresh skipped: {ref_err}")
+                await cb.answer("🔄 Progress refreshed!", show_alert=False)
 
         # Stats popup
         elif "stats" in cb.data:

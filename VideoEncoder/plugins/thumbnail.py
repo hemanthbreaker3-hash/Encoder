@@ -1,12 +1,14 @@
+import html
 import logging
 
-from pyrogram import Client, filters
-from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram import filters
+from pyrogram.types import CallbackQuery, InlineKeyboardMarkup
 
-from .. import app, BOT_NAME
+from .. import BOT_HANDLE, BOT_NAME, app
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat
+from ..utils.ui_style import bsc, btn, sc
 
 THUMB_PROMPT_TEXT = "🖼 Send me a photo (as a reply to this message) to set as your custom thumbnail."
 
@@ -23,31 +25,38 @@ async def thumb_command(client, message):
         # Allow replying directly to a photo with /thumb or /setthumb
         if message.reply_to_message and message.reply_to_message.photo:
             await db.set_thumbnail(user_id, message.reply_to_message.photo.file_id)
-            await message.reply_text(f"<b>✅ {BOT_NAME} — Custom thumbnail saved!</b>")
+            await message.reply_text(f"✅ {bsc(f'{BOT_NAME} • CUSTOM THUMBNAIL SAVED!')}")
             return
 
         thumbnail = await db.get_thumbnail(user_id)
         buttons = [
             [
-                InlineKeyboardButton("🖼 Set / Replace", callback_data="set_thumb"),
-                InlineKeyboardButton("🗑 Delete", callback_data="del_thumb"),
+                btn("🖼 Set / Replace", callback_data="set_thumb", style="success"),
+                btn("🗑 Delete", callback_data="del_thumb", style="danger"),
             ],
-            [InlineKeyboardButton("❌ Close", callback_data="closeMeh")],
+            [btn("❌ Close", callback_data="closeMeh", style="danger")],
         ]
         if thumbnail:
             await message.reply_photo(
                 photo=thumbnail,
-                caption=f"<b>🖼 {BOT_NAME} — Current Custom Thumbnail</b>",
+                caption=(
+                    f"╭── {bsc(f'🖼 {BOT_NAME} • CUSTOM THUMBNAIL')}\n"
+                    f"│ ▸ {sc('Status')}: <code>Active</code>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                ),
                 reply_markup=InlineKeyboardMarkup(buttons),
             )
         else:
             await message.reply_text(
-                f"<b>🖼 {BOT_NAME} — Custom Thumbnail</b>\n\nYou don't have a custom thumbnail set yet.",
+                f"╭── {bsc(f'🖼 {BOT_NAME} • CUSTOM THUMBNAIL')}\n"
+                f"│ ▸ {sc('Status')}: <code>Not Set</code>\n"
+                f"│ {sc('Tap Set / Replace below or reply to any photo with')} <code>/thumb</code>.\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
                 reply_markup=InlineKeyboardMarkup(buttons),
             )
     except Exception as e:
         logging.error(f"Error in thumb_command: {e}")
-        await message.reply_text(f"<b>❌ Error:</b> <code>{e}</code>")
+        await message.reply_text(f"❌ {bsc('ERROR')}: <code>{html.escape(str(e))}</code>")
 
 
 @app.on_callback_query(filters.regex("^(set_thumb|del_thumb)$"), group=1)
@@ -96,8 +105,8 @@ async def save_thumb(client, message):
                 return
             await AddUserToDatabase(client, message)
             await db.set_thumbnail(user_id, file_id)
-            await message.reply_text(f"<b>✅ {BOT_NAME} — Custom thumbnail saved!</b>")
+            await message.reply_text(f"✅ {bsc(f'{BOT_NAME} • CUSTOM THUMBNAIL SAVED!')}")
 
     except Exception as e:
         logging.error(f"Error in save_thumb: {e}")
-        await message.reply_text(f"<b>❌ Error:</b> <code>{e}</code>")
+        await message.reply_text(f"❌ {bsc('ERROR')}: <code>{html.escape(str(e))}</code>")

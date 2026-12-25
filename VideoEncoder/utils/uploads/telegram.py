@@ -9,7 +9,7 @@ from pyrogram.errors import BadRequest
 from ... import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, log
 from ..database.access_db import db
 from ..display_progress import TimeFormatter, humanbytes, progress_for_pyrogram
-from ..encoding import get_duration, get_thumbnail, get_width_height
+from ..encoding import get_codec, get_duration, get_thumbnail, get_width_height
 from ..languages import extract_audio_languages
 
 _BOLD_TAG_RE = re.compile(r"</?(?:b|strong)\s*>", re.IGNORECASE)
@@ -82,9 +82,18 @@ async def _build_upload_caption(user_id: int, new_file: str, filename: str, dura
     dur_str = TimeFormatter(duration) if duration else "0s"
     res_str = f"{width}x{height}" if width and height else "Source"
     try:
-        codec_str = "H.265 (HEVC)" if (await db.get_hevc(user_id)) else "H.264 (AVC)"
+        v_codecs = get_codec(new_file, channel="v:0")
+        v_raw = v_codecs[0].lower() if v_codecs else ""
+        if v_raw in ("hevc", "h265", "libx265"):
+            codec_str = "H.265 (HEVC)"
+        elif v_raw in ("h264", "avc", "libx264"):
+            codec_str = "H.264 (AVC)"
+        elif v_raw:
+            codec_str = v_raw.upper()
+        else:
+            codec_str = "H.265 (HEVC)" if (await db.get_hevc(user_id)) else "H.264 (AVC)"
     except Exception:
-        codec_str = "H.264"
+        codec_str = "H.264 (AVC)"
 
     try:
         langs_en, langs_native = extract_audio_languages(new_file)

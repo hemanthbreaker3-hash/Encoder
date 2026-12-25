@@ -34,7 +34,12 @@ QUALITY_MAP = {
     "src": "OG",
 }
 
-KNOWN_VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".webm", ".mov", ".ts", ".m4v", ".flv"}
+KNOWN_VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".webm", ".mov", ".ts", ".m4v", ".flv", ".3gp"}
+
+# Lookahead stop pattern for unquoted -n values (stops before any known flag, URL, or '|')
+_NEXT_FLAG_STOP = (
+    r"(?=\s+(?:-{1,2}(?:en|encode|cm|compress|n|name|h\.?264|h\.?265|x264|x265|avc|hevc)(?=\s|$|\|)|https?://)|\s*\||$)"
+)
 
 
 def sanitize_filename(name: Optional[str]) -> str:
@@ -79,22 +84,16 @@ def _is_quality_arg(token: str) -> bool:
     return True
 
 
+def _ends_with_video_ext(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return any(low.endswith(ext) for ext in KNOWN_VIDEO_EXTS)
+
+
 def parse_command_flags(text: Optional[str]) -> dict:
     """
-    Parse command text for -en (encode), -cm (compress), -n (custom output name with extension),
-    multi-quality comma lists, URLs, and legacy '| custom_name' in ANY order.
-
-    Examples:
-      /dl -en 480p
-      /dl -en 480p,720p,1080p -n My Anime Ep 01.mkv
-      /dl -n My Custom Movie.mp4 -cm 480p,720p
-      /dl -n "Quoted Name - Part 1.mkv" -en 720p
-      /ddl https://example.com/v.mp4 -en 480p,720p -n Movie Title.mkv
-      /ddl https://example.com/v.mp4 | CustomName.mkv -cm 480p,720p
-      /en 480p,720p -n Episode 01.mkv
-      /cm 480p,720p https://example.com/v.mp4 -n Episode 01.mp4
-      /af -en 720p -n Dual Audio.mkv
-      /batch https://example.com/archive.zip -cm 480p,720p
+    Parse command text for -en (encode), -cm (compress), -h.264 / -h.265 (codec override),
+    -n (custom output name with extension), multi-quality comma lists, URLs, and legacy '| custom_name'
+    in ANY order.
     """
     raw = (text or "").strip()
     if not raw:
@@ -102,6 +101,7 @@ def parse_command_flags(text: Optional[str]) -> dict:
             "cmd": "",
             "mode": "encode",
             "qualities": [None],
+            "codec": None,
             "has_flag": False,
             "url": None,
             "custom_name": None,
@@ -114,10 +114,10 @@ def parse_command_flags(text: Optional[str]) -> dict:
     mode = "compress" if cmd in ("/cm", "/compress") else "encode"
     has_flag = cmd in ("/en", "/encode", "/cm", "/compress")
     qualities: List[str] = []
+    codec: Optional[str] = None
     custom_name: Optional[str] = None
 
     # 1. Extract -n / --name first (supports quoted or multi-word names until next flag, URL, or '|')
-    # Case A: Quoted value: -n "My Movie - Part 1.mkv" or -n 'My Movie.mp4'
     quoted_name_re = re.compile(
         r"""(?:^|\s)(?:-n|--name)\s+(?:"([^"]+)"|'([^']+)')""",
         re.IGNORECASE,
@@ -132,22 +132,50 @@ def parse_command_flags(text: Optional[str]) -> dict:
 
     cleaned = quoted_name_re.sub(_consume_quoted_name, arg_str)
 
-    # Case B: Unquoted multi-word value: -n My Custom Movie.mkv (stops before -en/-cm/-n, https://, or |)
     unquoted_name_re = re.compile(
-        r"(?:^|\s)(?:-n|--name)\s+(.+?)(?=\s+(?:-{1,2}(?:en|encode|cm|compress|n|name)\b|https?://)|\s*\||$)",
+        r"(?:^|\s)(?:-n|--name)\s+(.+?)" + _NEXT_FLAG_STOP,
         re.IGNORECASE,
     )
 
     def _consume_unquoted_name(match):
         nonlocal custom_name
         val = (match.group(1) or "").strip()
+        leftover = []
         if val:
-            custom_name = sanitize_filename(val)
-        return " "
+            # If user wrote `-n My Movie.mkv 480p,720p`, peel trailing quality tokens after the extension
+            toks = val.split()
+            while len(toks) > 1 and _is_quality_arg(toks[-1]):
+                prefix = " ".join(toks[:-1])
+                if _ends_with_video_ext(prefix) or "," in toks[-1]:
+                    leftover.insert(0, toks.pop())
+                else:
+                    break
+            final_val = " ".join(toks).strip()
+            if final_val:
+                custom_name = sanitize_filename(final_val)
+        return f" {' '.join(leftover)} " if leftover else " "
 
     cleaned = unquoted_name_re.sub(_consume_unquoted_name, cleaned).strip()
 
-    # 2. Extract -en / -cm flags with optional comma-separated qualities
+    # 2. Extract -h.264 / -h.265 / -x264 / -x265 / -avc / -hevc codec flags
+    codec_pattern = re.compile(
+        r"(?:^|\s)(-{1,2}(?:h\.?264|h\.?265|x264|x265|avc|hevc))(?=\s|$|\|)",
+        re.IGNORECASE,
+    )
+
+    def _consume_codec(match):
+        nonlocal codec, has_flag
+        tok = match.group(1).lower().lstrip("-").replace(".", "")
+        has_flag = True
+        if tok in ("h265", "x265", "hevc"):
+            codec = "h265"
+        else:
+            codec = "h264"
+        return " "
+
+    cleaned = codec_pattern.sub(_consume_codec, cleaned).strip()
+
+    # 3. Extract -en / -cm flags with optional comma-separated qualities
     flag_pattern = re.compile(
         r"(?:^|\s)(-{1,2}(?:en|encode|cm|compress))(?:\s+([^\s|]+(?:\s*,\s*[^\s|]+)*))?(?=\s|$|\|)",
         re.IGNORECASE,
@@ -171,14 +199,14 @@ def parse_command_flags(text: Optional[str]) -> dict:
 
     cleaned = flag_pattern.sub(_consume_flag, cleaned).strip()
 
-    # 3. Support legacy '| custom_filename' if -n was not explicitly given
+    # 4. Support legacy '| custom_filename' if -n was not explicitly given
     if "|" in cleaned:
         left, right = cleaned.split("|", 1)
         cleaned = left.strip()
         if not custom_name and right.strip():
             custom_name = sanitize_filename(right.strip())
 
-    # 4. Extract URL and bare quality tokens (e.g. '/en 480p,720p' or '/cm https://... 480p,720p')
+    # 5. Extract URL and bare quality tokens
     url = None
     remaining_tokens = []
     for tok in cleaned.split():
@@ -198,16 +226,19 @@ def parse_command_flags(text: Optional[str]) -> dict:
         "cmd": cmd,
         "mode": mode,
         "qualities": qualities if qualities else [None],
+        "codec": codec,
         "has_flag": has_flag,
         "url": url,
         "custom_name": custom_name or None,
     }
 
 
-def format_quality_label(res: Optional[str], mode: str = "encode") -> str:
-    """Human-readable badge like '480p • Encode' or '720p • Compress'."""
-    if not res or res == "OG":
-        q_str = "Source"
-    else:
-        q_str = f"{res}p"
-    return f"{q_str} • Compress" if mode == "compress" else f"{q_str} • Encode"
+def format_quality_label(res: Optional[str], mode: str = "encode", codec: Optional[str] = None) -> str:
+    """Human-readable badge like '480p • H.265 • Compress' or '720p • Encode'."""
+    q_str = "Source" if (not res or res == "OG") else f"{res}p"
+    mode_str = "Compress" if mode == "compress" else "Encode"
+    if codec == "h265":
+        return f"{q_str} • H.265 • {mode_str}"
+    if codec == "h264":
+        return f"{q_str} • H.264 • {mode_str}"
+    return f"{q_str} • {mode_str}"

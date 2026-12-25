@@ -23,7 +23,8 @@ from .cmd_parser import format_quality_label
 from .database.access_db import db
 from .display_progress import TimeFormatter
 from .encoding import encode, extract_subs, get_last_encode_error
-from .task_tracker import update_task
+import json
+from .task_tracker import get_active_task, progress_buttons, render_live_progress_card, update_task
 from .ui_style import bsc, btn, sc
 from .uploads import upload_worker
 
@@ -117,27 +118,30 @@ async def check_chat(message, chat):
     return None
 
 
-async def handle_url(url: str, filepath: str, msg) -> str:
+async def handle_url(url: str, target_path: str, msg, auto_name: bool = False) -> str:
     """
     Strictly aria2c-only direct URL download engine (no browser user-agent, no fallbacks).
-    Uses official aria2c CLI options with --show-console-readout=false and --summary-interval=2
-    for clean newline-delimited live progress reporting.
+    When auto_name=True, target_path is a dedicated task directory and --out is omitted so aria2c
+    natively fetches the real server filename via Content-Disposition / redirects.
     """
     if not shutil.which("aria2c"):
         raise RuntimeError("aria2c binary is not installed on this server.")
 
-    abs_path = os.path.abspath(filepath)
-    out_dir = os.path.dirname(abs_path)
-    out_name = os.path.basename(abs_path)
-    os.makedirs(out_dir, exist_ok=True)
-    aria2_ctrl = abs_path + ".aria2"
-
-    # Prevent aria2c exit code 13 if a stale file exists without its .aria2 control file
-    if os.path.isfile(abs_path) and not os.path.isfile(aria2_ctrl):
-        try:
-            os.remove(abs_path)
-        except OSError:
-            pass
+    abs_target = os.path.abspath(target_path)
+    if auto_name:
+        out_dir = abs_target
+        out_name = None
+        os.makedirs(out_dir, exist_ok=True)
+    else:
+        out_dir = os.path.dirname(abs_target)
+        out_name = os.path.basename(abs_target)
+        os.makedirs(out_dir, exist_ok=True)
+        aria2_ctrl = abs_target + ".aria2"
+        if os.path.isfile(abs_target) and not os.path.isfile(aria2_ctrl):
+            try:
+                os.remove(abs_target)
+            except OSError:
+                pass
 
     cmd = [
         "aria2c",
@@ -149,6 +153,7 @@ async def handle_url(url: str, filepath: str, msg) -> str:
         "--always-resume=false",
         "--allow-overwrite=true",
         "--auto-file-renaming=false",
+        "--content-disposition-default-utf8=true",
         "--max-tries=5",
         "--retry-wait=3",
         "--connect-timeout=30",
@@ -161,13 +166,15 @@ async def handle_url(url: str, filepath: str, msg) -> str:
         "--human-readable=true",
         "--console-log-level=warn",
         f"--dir={out_dir}",
-        f"--out={out_name}",
-        url,
     ]
+    if out_name:
+        cmd.append(f"--out={out_name}")
+    cmd.append(url)
 
     start_time = time.time()
     last_edit = 0.0
     err_lines = []
+    detected_file = None
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -175,12 +182,37 @@ async def handle_url(url: str, filepath: str, msg) -> str:
         stderr=asyncio.subprocess.STDOUT,
     )
 
+    # Register aria2c PID in status.json so the Cancel button works during direct downloads too
+    try:
+        active = get_active_task() or {}
+        with open(os.path.join(download_dir, "status.json"), "w", encoding="utf-8") as sf:
+            json.dump(
+                {
+                    "running": True,
+                    "pid": proc.pid,
+                    "message": getattr(msg, "id", 0),
+                    "user": active.get("user_id", 0),
+                },
+                sf,
+                indent=2,
+            )
+    except Exception:
+        pass
+
     while True:
         raw_line = await proc.stdout.readline()
         if not raw_line:
             break
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line:
+            continue
+
+        # Capture real server filename reported by aria2c summary ('FILE: /path/to/realname.mkv')
+        if line.startswith("FILE:"):
+            cand = line.split("FILE:", 1)[1].strip()
+            if cand:
+                detected_file = cand
+                update_task(filename=os.path.basename(cand))
             continue
 
         m = _ARIA2_LINE_RE.search(line)
@@ -198,6 +230,8 @@ async def handle_url(url: str, filepath: str, msg) -> str:
                 speed=speed_str,
                 processed=done_s,
                 total=total_disp,
+                conns=cn_s,
+                engine="ARIA2C 16x",
                 elapsed=elapsed,
                 eta=eta_str,
             )
@@ -205,41 +239,51 @@ async def handle_url(url: str, filepath: str, msg) -> str:
             now = time.time()
             if now - last_edit >= 4.0:
                 last_edit = now
-                filled = max(0, min(10, math.floor(pct / 10)))
-                bar = "█" * filled + "░" * (10 - filled)
-                text = (
-                    f"╭── {bsc(f'⚡ {BOT_NAME} • ARIA2C DOWNLOAD')}\n"
-                    f"│ [{bar}] <code>{pct:.1f}%</code>\n"
-                    f"│ ▸ {sc('Done')}: <code>{done_s}</code> / <code>{total_disp}</code>  •  {sc('Conns')}: <code>{cn_s}</code>\n"
-                    f"│ ▸ {sc('Speed')}: <code>{speed_str}</code>  •  {sc('ETA')}: <code>{eta_str}</code>\n"
-                    f"│ ▸ {sc('Engine')}: <code>ARIA2C 16x</code>\n"
-                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
-                )
-                try:
-                    await msg.edit_text(text)
-                except Exception:
-                    pass
+                text = render_live_progress_card()
+                if text:
+                    try:
+                        await msg.edit_text(text, reply_markup=progress_buttons())
+                    except Exception:
+                        pass
         elif "[ERROR]" in line or "Exception:" in line or "errorCode=" in line:
             err_lines.append(line)
 
     await proc.wait()
 
-    if os.path.isfile(aria2_ctrl):
+    # Resolve the exact downloaded file path
+    final_path = None
+    if auto_name:
+        if detected_file and os.path.isfile(detected_file):
+            final_path = detected_file
+        elif os.path.isdir(out_dir):
+            candidates = [
+                os.path.join(out_dir, f)
+                for f in os.listdir(out_dir)
+                if not f.endswith(".aria2") and os.path.isfile(os.path.join(out_dir, f))
+            ]
+            if candidates:
+                final_path = max(candidates, key=os.path.getsize)
+    else:
+        final_path = abs_target
+
+    # Clean up any leftover .aria2 control file
+    if final_path and os.path.isfile(final_path + ".aria2"):
         try:
-            os.remove(aria2_ctrl)
+            os.remove(final_path + ".aria2")
         except OSError:
             pass
 
-    if proc.returncode != 0 or not os.path.isfile(abs_path) or os.path.getsize(abs_path) == 0:
+    if proc.returncode != 0 or not final_path or not os.path.isfile(final_path) or os.path.getsize(final_path) == 0:
         code_desc = _ARIA2_EXIT_CODES.get(proc.returncode, f"exit code {proc.returncode}")
         detail = " | ".join(err_lines[-2:]) if err_lines else code_desc
         LOGGER.error(f"aria2c failed (rc={proc.returncode}): {detail}")
         raise RuntimeError(f"aria2c download failed ({code_desc}): {detail}")
 
-    return abs_path
+    update_task(filename=os.path.basename(final_path))
+    return final_path
 
 
-async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", qualities=None, custom_name=None):
+async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", qualities=None, custom_name=None, codec_override=None):
     """
     Encode or compress `filepath` for one or multiple target qualities (e.g. ['480', '720']),
     uploading each finished output to the user's destination before cleaning up.
@@ -260,7 +304,7 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
     mode_tag = "COMPRESS" if mode == "compress" else "ENCODE"
 
     for idx, q in enumerate(qualities, start=1):
-        q_label = format_quality_label(q, mode=mode)
+        q_label = format_quality_label(q, mode=mode, codec=codec_override)
         pass_info = f"{idx}/{total_q}" if total_q > 1 else None
         try:
             step_hdr = f"🎬 {BOT_NAME} • {mode_tag} ({idx}/{total_q})" if total_q > 1 else f"🎬 {BOT_NAME} • {mode_tag}"
@@ -290,6 +334,7 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
             pass_info=pass_info,
             custom_name=custom_name,
             multi_quality=(total_q > 1),
+            codec_override=codec_override,
         )
 
         if not new_file:

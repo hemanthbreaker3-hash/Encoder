@@ -1,8 +1,7 @@
 import math
 import time
 
-from .. import BOT_HANDLE, BOT_NAME, PROGRESS
-from .task_tracker import update_task
+from .task_tracker import progress_buttons, render_live_progress_card, update_task
 
 _last_update_times = {}
 
@@ -13,68 +12,34 @@ async def progress_for_pyrogram(current, total, ud_type, message, start):
     msg_key = (message.chat.id, message.id)
     last_t = _last_update_times.get(msg_key, 0.0)
 
+    percentage = (current * 100 / total) if total > 0 else 0.0
+    speed = (current / diff) if diff > 0 else 0.0
+    time_to_completion = round((total - current) / speed) if speed > 0 else 0
+    eta_str = TimeFormatter(seconds=time_to_completion) if time_to_completion > 0 else "0s"
+    elapsed_str = TimeFormatter(diff)
+    stage = "Uploading" if "upload" in (ud_type or "").lower() else "Downloading"
+
+    # Always keep live telemetry fresh for /mytask and Refresh button
+    update_task(
+        stage=stage,
+        percent=percentage,
+        speed=humanbytes(speed) + "/s",
+        processed=humanbytes(current),
+        total=humanbytes(total),
+        elapsed=elapsed_str,
+        eta=eta_str,
+    )
+
     if current == total or (now - last_t) >= 5.0:
         _last_update_times[msg_key] = now
         if current == total:
             _last_update_times.pop(msg_key, None)
         try:
-            percentage = (current * 100 / total) if total > 0 else 0.0
-            speed = (current / diff) if diff > 0 else 0.0
-            time_to_completion = round((total - current) / speed) if speed > 0 else 0
-            eta_str = TimeFormatter(seconds=time_to_completion) if time_to_completion > 0 else "0s"
-            filled = max(0, min(10, math.floor(percentage / 10)))
-            progress_bar = "█" * filled + "░" * (10 - filled)
-
-            stage = "Uploading" if "upload" in (ud_type or "").lower() else "Downloading"
-            update_task(
-                stage=stage,
-                percent=percentage,
-                speed=humanbytes(speed) + "/s",
-                processed=humanbytes(current),
-                total=humanbytes(total),
-                elapsed=TimeFormatter(diff),
-                eta=eta_str,
-            )
-
-            tmp = (
-                f"[{progress_bar}] <code>{percentage:.1f}%</code>"
-                + PROGRESS.format(
-                    humanbytes(current),
-                    humanbytes(total),
-                    humanbytes(speed) + "/s",
-                    eta_str,
-                )
-            )
-            await message.edit(
-                text=f"<b>{ud_type}</b>\n{tmp}\n<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>"
-            )
+            text = render_live_progress_card()
+            if text:
+                await message.edit(text=text, reply_markup=progress_buttons())
         except Exception:
             pass
-
-
-async def progress_for_url(downloader, msg):
-    total_length = downloader.filesize if downloader.filesize else 0
-    downloaded = downloader.get_dl_size() or 0
-    speed = downloader.get_speed(human=True) or "0 B/s"
-    estimated_total_time = downloader.get_eta(human=True) or "Calculating..."
-    percentage = (downloader.get_progress() or 0) * 100
-    filled = max(0, min(10, math.floor(percentage / 10)))
-    progress_bar = "█" * filled + "░" * (10 - filled)
-    progress_str = (
-        f"<b>📥 Downloading from URL...</b>\n"
-        f"[{progress_bar}] <code>{percentage:.1f}%</code>"
-        + PROGRESS.format(
-            humanbytes(downloaded),
-            humanbytes(total_length),
-            speed,
-            estimated_total_time,
-        )
-        + f"\n<i>⚡ {BOT_NAME} • {BOT_HANDLE}</i>"
-    )
-    try:
-        await msg.edit_text(progress_str)
-    except Exception:
-        pass
 
 
 def humanbytes(size):
