@@ -3,7 +3,7 @@ import logging
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
-from .. import BOT_NAME
+from .. import app, BOT_NAME
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat
@@ -11,7 +11,7 @@ from ..utils.helper import check_chat
 THUMB_PROMPT_TEXT = "🖼 Send me a photo (as a reply to this message) to set as your custom thumbnail."
 
 
-@Client.on_message(filters.command(["thumb", "setthumb"]))
+@app.on_message(filters.command(["thumb", "setthumb"]))
 async def thumb_command(client, message):
     c = await check_chat(message, chat="Both")
     if not c:
@@ -50,7 +50,7 @@ async def thumb_command(client, message):
         await message.reply_text(f"<b>❌ Error:</b> <code>{e}</code>")
 
 
-@Client.on_callback_query(filters.regex("^(set_thumb|del_thumb)$"), group=1)
+@app.on_callback_query(filters.regex("^(set_thumb|del_thumb)$"), group=1)
 async def cb_handler(client, query: CallbackQuery):
     data = query.data
     user_id = query.from_user.id
@@ -79,7 +79,7 @@ async def cb_handler(client, query: CallbackQuery):
             pass
 
 
-@Client.on_message(filters.photo & filters.private)
+@app.on_message(filters.photo & filters.private)
 async def save_thumb(client, message):
     try:
         user_id = message.from_user.id

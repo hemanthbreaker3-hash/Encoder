@@ -6,7 +6,7 @@ from pyrogram import Client, filters
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from .. import BOT_NAME, data
+from .. import app, BOT_NAME, data
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat
 
@@ -77,7 +77,7 @@ async def queue_answer(app, callback_query):
     await callback_query.answer()
 
 
-@Client.on_message(filters.command(["queue"]))
+@app.on_message(filters.command(["queue"]))
 async def queue_message(app, message):
     c = await check_chat(message, chat="Both")
     if not c:
@@ -99,7 +99,7 @@ async def queue_message(app, message):
         await msg.edit("<b>🥱 No active encodes in queue.</b>")
 
 
-@Client.on_message(filters.command("clear"))
+@app.on_message(filters.command("clear"))
 async def clear(app, message):
     c = await check_chat(message, chat="Sudo")
     if not c:

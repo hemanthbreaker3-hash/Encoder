@@ -1,14 +1,14 @@
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from .. import BOT_HANDLE, BOT_NAME
+from .. import app, BOT_HANDLE, BOT_NAME
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat, output
 from ..utils.settings import OpenSettings
 
 
-@Client.on_message(filters.command("reset"))
+@app.on_message(filters.command("reset"))
 async def reset(bot: Client, update: Message):
     c = await check_chat(update, chat="Both")
     if not c:
@@ -21,7 +21,7 @@ async def reset(bot: Client, update: Message):
     )
 
 
-@Client.on_message(filters.command("settings"))
+@app.on_message(filters.command("settings"))
 async def settings_handler(bot: Client, event: Message):
     c = await check_chat(event, chat="Both")
     if not c:
@@ -31,7 +31,7 @@ async def settings_handler(bot: Client, event: Message):
     await OpenSettings(editable, user_id=event.from_user.id)
 
 
-@Client.on_message(filters.command("vset"))
+@app.on_message(filters.command("vset"))
 async def settings_viewer(bot: Client, event: Message):
     c = await check_chat(event, chat="Both")
     if not c:

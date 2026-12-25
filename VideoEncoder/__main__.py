@@ -1,11 +1,25 @@
 import asyncio
+import importlib
 import json
 import time
 
 import dns.resolver
 from pyrogram import idle
+from pyrogram.types import BotCommand
 
-from . import BOT_HANDLE, BOT_NAME, BOT_URL, LOGGER, app, botStartTime, data, log, port
+from . import (
+    BOT_HANDLE,
+    BOT_NAME,
+    BOT_URL,
+    LOGGER,
+    app,
+    botStartTime,
+    data,
+    log,
+    owner,
+    port,
+    sudo_users,
+)
 from .utils.database.access_db import db
 
 try:
@@ -16,6 +30,64 @@ try:
     dns.resolver.default_resolver = resolver
 except Exception as e:
     LOGGER.warning(f"DNS resolver setup skipped: {e}")
+
+# Explicitly load every plugin module so all @app handlers are 100% registered
+PLUGIN_MODULES = [
+    "start",
+    "panel",
+    "auth",
+    "encode",
+    "settings",
+    "status",
+    "queue",
+    "thumbnail",
+    "upload",
+    "speed_test",
+    "pyexec",
+    "callbacks_",
+]
+
+BOT_COMMANDS = [
+    BotCommand("start", "Start the bot & open quick menu"),
+    BotCommand("help", "Show all commands & usage guide"),
+    BotCommand("panel", "Admin Control Panel (Channels, Log, Branding)"),
+    BotCommand("dl", "Encode replied or attached Telegram video"),
+    BotCommand("af", "Reorder audio tracks & encode"),
+    BotCommand("ddl", "Encode from Direct Link or Google Drive"),
+    BotCommand("batch", "Batch encode archive or folder"),
+    BotCommand("settings", "Open interactive encoding settings"),
+    BotCommand("vset", "View current encoding settings summary"),
+    BotCommand("reset", "Reset your encoding settings to defaults"),
+    BotCommand("thumb", "View, set, or delete custom thumbnail"),
+    BotCommand("status", "Live system & active encoding status"),
+    BotCommand("queue", "View & manage queued tasks"),
+    BotCommand("stats", "Detailed server & bot statistics"),
+    BotCommand("source", "Bot info & official channel links"),
+    BotCommand("speedtest", "Run server network speedtest (Admin)"),
+    BotCommand("vupload", "Upload local file as video (Admin)"),
+    BotCommand("dupload", "Upload local file as document (Admin)"),
+    BotCommand("gupload", "Upload local file to Google Drive (Admin)"),
+    BotCommand("clean", "Clean temporary downloads & encodes (Admin)"),
+    BotCommand("clear", "Purge pending queue tasks (Admin)"),
+    BotCommand("logs", "Download bot log file (Admin)"),
+    BotCommand("addchat", "Authorize a chat or user (Owner)"),
+    BotCommand("rmchat", "Remove authorized chat or user (Owner)"),
+    BotCommand("addsudo", "Add a sudo admin (Owner)"),
+    BotCommand("rmsudo", "Remove a sudo admin (Owner)"),
+    BotCommand("restart", "Restart the bot (Admin)"),
+    BotCommand("update", "Pull updates & restart bot (Admin)"),
+]
+
+
+def _load_all_plugins():
+    loaded = 0
+    for mod_name in PLUGIN_MODULES:
+        try:
+            importlib.import_module(f"{__package__}.plugins.{mod_name}")
+            loaded += 1
+        except Exception as e:
+            LOGGER.exception(f"Failed to load plugin '{mod_name}': {e}")
+    LOGGER.info(f"Loaded {loaded}/{len(PLUGIN_MODULES)} {BOT_NAME} plugins successfully.")
 
 
 async def _handle_health_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -60,7 +132,59 @@ async def _start_health_server():
         return None
 
 
+async def _notify_startup(me):
+    startup_text = (
+        f"<b>⚡ {BOT_NAME} Encoder Bot Started!</b>\n\n"
+        f"<b>• Bot:</b> @{me.username}\n"
+        f"<b>• Engine:</b> <code>cbgram + cbcrypto</code>\n"
+        f"<b>• Commands:</b> <code>{len(BOT_COMMANDS)}</code> registered\n"
+        f"<b>• Quick Controls:</b> Send /panel or /help\n"
+        f"<b>• Brand:</b> <a href='{BOT_URL}'>{BOT_NAME}</a> ({BOT_HANDLE})"
+    )
+
+    # Collect all Owners + Env Sudo Admins + DB Sudo Admins + Optional Log Channel
+    recipients = []
+    for uid in list(owner) + list(sudo_users):
+        if uid not in recipients:
+            recipients.append(int(uid))
+
+    try:
+        db_sudo_raw = await db.get_sudo() or ""
+        for tok in db_sudo_raw.replace(",", " ").split():
+            try:
+                uid = int(tok)
+                if uid not in recipients:
+                    recipients.append(uid)
+            except ValueError:
+                pass
+    except Exception as e:
+        LOGGER.warning(f"Could not read DB sudo admins for startup notify: {e}")
+
+    try:
+        active_log = await db.get_log_channel()
+    except Exception:
+        active_log = None
+    if active_log is None:
+        active_log = log
+    if active_log and int(active_log) not in recipients:
+        recipients.append(int(active_log))
+
+    sent_count = 0
+    for chat_id in recipients:
+        try:
+            await app.send_message(
+                chat_id=chat_id,
+                text=startup_text,
+                disable_web_page_preview=True,
+            )
+            sent_count += 1
+        except Exception as e:
+            LOGGER.warning(f"Could not send startup message to {chat_id}: {e}")
+    LOGGER.info(f"Sent startup notification to {sent_count}/{len(recipients)} admin/owner/log target(s).")
+
+
 async def main():
+    _load_all_plugins()
     health_server = await _start_health_server()
 
     # Verify MongoDB connection early
@@ -75,29 +199,15 @@ async def main():
     me = await app.get_me()
     LOGGER.info(f"{BOT_NAME} Bot Started as @{me.username} (cbgram engine)!")
 
-    # Resolve optional log channel (DB /panel value takes precedence over env)
-    active_log = None
+    # Register all commands in Telegram's bot command menu
     try:
-        active_log = await db.get_log_channel()
-    except Exception:
-        pass
-    if active_log is None:
-        active_log = log
+        await app.set_bot_commands(BOT_COMMANDS)
+        LOGGER.info(f"Registered {len(BOT_COMMANDS)} bot commands in Telegram.")
+    except Exception as e:
+        LOGGER.warning(f"Could not register bot commands: {e}")
 
-    if active_log:
-        try:
-            await app.send_message(
-                chat_id=int(active_log),
-                text=(
-                    f"<b>⚡ {BOT_NAME} Encoder Bot Started!</b>\n\n"
-                    f"<b>• Bot:</b> @{me.username}\n"
-                    f"<b>• Engine:</b> <code>cbgram + cbcrypto</code>\n"
-                    f"<b>• Brand:</b> <a href='{BOT_URL}'>{BOT_NAME}</a> ({BOT_HANDLE})"
-                ),
-                disable_web_page_preview=True,
-            )
-        except Exception as e:
-            LOGGER.warning(f"Could not send startup message to log channel ({active_log}): {e}")
+    # Notify all owners, sudo admins, and optional log channel
+    await _notify_startup(me)
 
     await idle()
     await app.stop()

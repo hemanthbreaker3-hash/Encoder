@@ -2,13 +2,13 @@ import asyncio
 
 from pyrogram import Client, filters
 
-from .. import data
+from .. import app, data
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat
 from ..utils.tasks import handle_tasks
 
 
-@Client.on_message(filters.command("dl"))
+@app.on_message(filters.command("dl"))
 async def encode_video(app, message):
     c = await check_chat(message, chat="Both")
     if not c:
@@ -32,7 +32,7 @@ async def encode_video(app, message):
     await asyncio.sleep(1)
 
 
-@Client.on_message(filters.command("af"))
+@app.on_message(filters.command("af"))
 async def audio_features(app, message):
     c = await check_chat(message, chat="Both")
     if not c:
@@ -56,7 +56,7 @@ async def audio_features(app, message):
     await asyncio.sleep(1)
 
 
-@Client.on_message(filters.command("ddl"))
+@app.on_message(filters.command("ddl"))
 async def url_encode(app, message):
     c = await check_chat(message, chat="Both")
     if not c:
@@ -75,7 +75,7 @@ async def url_encode(app, message):
     await asyncio.sleep(1)
 
 
-@Client.on_message(filters.command("batch"))
+@app.on_message(filters.command("batch"))
 async def batch_encode(app, message):
     c = await check_chat(message, chat="Both")
     if not c:

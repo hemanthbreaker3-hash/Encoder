@@ -3,7 +3,7 @@ from .lk21_patch import *  # noqa: F401, F403  MUST BE FIRST LINE
 from pyrogram import Client, filters
 from pyrogram.errors import RPCError
 
-from .. import BOT_HANDLE, BOT_NAME, BOT_URL, LOGGER
+from .. import app, BOT_HANDLE, BOT_NAME, BOT_URL, LOGGER
 from . import (  # noqa: F401
     direct_link_generator,
     display_progress,
@@ -25,7 +25,7 @@ sauce = (
 )
 
 
-@Client.on_message(filters.command("source"))
+@app.on_message(filters.command("source"))
 async def g_s(_, message):
     try:
         await message.reply(

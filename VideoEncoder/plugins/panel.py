@@ -235,7 +235,7 @@ async def _render_ops_panel():
     return text, buttons
 
 
-@Client.on_message(filters.command("panel"))
+@app.on_message(filters.command("panel"))
 async def panel_command(client, message: Message):
     if not await _is_admin(message):
         await message.reply_text("<b>🔒 Admin Only:</b> Only Owner or Sudo users can open <code>/panel</code>.")
@@ -419,7 +419,7 @@ async def _resolve_chat_id_and_title(client: Client, message: Message):
         return cid, str(cid)
 
 
-@Client.on_message(filters.private & ~filters.command(["start", "help", "panel", "settings", "vset", "reset", "dl", "af", "ddl", "batch", "status", "stats", "queue", "thumb"]), group=2)
+@app.on_message(filters.private & ~filters.command(["start", "help", "panel", "settings", "vset", "reset", "dl", "af", "ddl", "batch", "status", "stats", "queue", "thumb"]), group=2)
 async def panel_input_listener(client: Client, message: Message):
     if not message.from_user:
         return

@@ -8,11 +8,11 @@ from io import BytesIO
 
 from pyrogram import Client, enums, filters
 
-from .. import memory_file
+from .. import app, memory_file
 from ..utils.helper import check_chat
 
 
-@Client.on_message(filters.command("exec"))
+@app.on_message(filters.command("exec"))
 async def run_code(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
@@ -113,7 +113,7 @@ async def run_code(client, message):
         await reply.edit_text(final_text)
 
 
-@Client.on_message(filters.command("sh"))
+@app.on_message(filters.command("sh"))
 async def run_shell(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:

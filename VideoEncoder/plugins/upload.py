@@ -5,14 +5,14 @@ import time
 from pyrogram import Client, filters
 from pyrogram.errors.exceptions.bad_request_400 import MessageIdInvalid
 
-from .. import BOT_NAME, download_dir
+from .. import app, BOT_NAME, download_dir
 from ..utils.encoding import get_duration, get_thumbnail, get_width_height
 from ..utils.helper import check_chat
 from ..utils.uploads.drive.upload import Uploader
 from ..utils.uploads.telegram import upload_doc, upload_video
 
 
-@Client.on_message(filters.command("dupload"))
+@app.on_message(filters.command("dupload"))
 async def docupload(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
@@ -37,7 +37,7 @@ async def docupload(client, message):
         await reply.delete()
 
 
-@Client.on_message(filters.command("vupload"))
+@app.on_message(filters.command("vupload"))
 async def videoupload(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
@@ -64,7 +64,7 @@ async def videoupload(client, message):
         await reply.delete()
 
 
-@Client.on_message(filters.command("gupload"))
+@app.on_message(filters.command("gupload"))
 async def driveupload(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
@@ -87,7 +87,7 @@ async def driveupload(client, message):
         await reply.delete()
 
 
-@Client.on_message(filters.command("logs"))
+@app.on_message(filters.command("logs"))
 async def logsup(client, message):
     c = await check_chat(message, chat="Sudo")
     if not c:

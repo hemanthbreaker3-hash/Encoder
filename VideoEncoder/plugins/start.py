@@ -16,7 +16,7 @@ from psutil import (
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from .. import BOT_HANDLE, BOT_NAME, BOT_URL, botStartTime
+from .. import app, BOT_HANDLE, BOT_NAME, BOT_URL, botStartTime
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.display_progress import TimeFormatter, humanbytes
@@ -35,7 +35,7 @@ def _bar(percent: float, length: int = 10) -> str:
     return "█" * filled + "░" * (length - filled)
 
 
-@Client.on_message(filters.command("start"))
+@app.on_message(filters.command("start"))
 async def start_message(app, message):
     c = await check_chat(message, chat="Both")
     if not c:
@@ -43,7 +43,7 @@ async def start_message(app, message):
     await AddUserToDatabase(app, message)
     text = (
         f"<b>⚡ Welcome to {BOT_NAME} Encoder Bot</b>\n\n"
-        f"Hello {message.from_user.mention()}!\n"
+        f"Hello {message.from_user.mention if message.from_user else 'User'}!\n"
         f"I compress, encode, watermark, and remux your videos with precision FFmpeg controls.\n\n"
         f"<b>📌 Quick Actions:</b>\n"
         f"• Reply to a video with <code>/dl</code> to encode\n"
@@ -55,7 +55,7 @@ async def start_message(app, message):
     await message.reply(text=text, disable_web_page_preview=True, reply_markup=start_but)
 
 
-@Client.on_message(filters.command("help"))
+@app.on_message(filters.command("help"))
 async def help_message(app, message):
     c = await check_chat(message, chat="Both")
     if not c:
@@ -93,7 +93,7 @@ async def help_message(app, message):
     await message.reply(text=msg, disable_web_page_preview=True, reply_markup=start_but)
 
 
-@Client.on_message(filters.command("stats"))
+@app.on_message(filters.command("stats"))
 async def show_status_count(_, event: Message):
     c = await check_chat(event, chat="Both")
     if not c:
@@ -163,7 +163,7 @@ async def showw_status(_):
     return text
 
 
-@Client.on_message(filters.command("clean"))
+@app.on_message(filters.command("clean"))
 async def delete_files(_, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
@@ -172,7 +172,7 @@ async def delete_files(_, message):
     await message.reply_text("<b>🧹 Cleaned all temporary download &amp; encode files!</b>")
 
 
-@Client.on_message(filters.command("restart"))
+@app.on_message(filters.command("restart"))
 async def restart_message(app, message):
     c = await check_chat(message, chat="Sudo")
     if not c:
@@ -182,7 +182,7 @@ async def restart_message(app, message):
     osexecl(executable, executable, "-m", "VideoEncoder")
 
 
-@Client.on_message(filters.command("update"))
+@app.on_message(filters.command("update"))
 async def update_message(app, message):
     c = await check_chat(message, chat="Sudo")
     if not c:

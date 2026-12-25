@@ -178,14 +178,13 @@ logging.getLogger("urllib3").setLevel(logging.WARNING)
 logging.getLogger("pymongo").setLevel(logging.WARNING)
 LOGGER = logging.getLogger(__name__)
 
-# cbgram Client (native fast Rust/C core via cbcrypto + cbgram)
+# cbgram Client (plugins are explicitly imported in __main__.py via @app decorators)
 app = Client(
     session,
     in_memory=True,
     bot_token=bot_token,
     api_id=api_id,
     api_hash=api_hash,
-    plugins={"root": os.path.join(__package__, "plugins")},
     parse_mode=enums.ParseMode.HTML,
     sleep_threshold=30,
     max_concurrent_transmissions=max_concurrent,

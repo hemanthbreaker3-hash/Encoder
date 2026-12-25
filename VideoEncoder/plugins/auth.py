@@ -1,6 +1,6 @@
 from pyrogram import Client, filters
 
-from .. import everyone, sudo_users
+from .. import app, everyone, sudo_users
 from ..utils.database.access_db import db
 from ..utils.helper import check_chat
 
@@ -11,7 +11,7 @@ def _parse_id_list(raw: str) -> list:
     return [tok for tok in str(raw).split() if tok.strip()]
 
 
-@Client.on_message(filters.command("addchat"))
+@app.on_message(filters.command("addchat"))
 async def addchat(client, message):
     c = await check_chat(message, chat="Owner")
     if not c:
@@ -31,7 +31,7 @@ async def addchat(client, message):
     await message.reply_text(f"<b>✅ Added to Authorized Chats!</b>\n<b>• ID:</b> <code>{user_id}</code>")
 
 
-@Client.on_message(filters.command("addsudo"))
+@app.on_message(filters.command("addsudo"))
 async def addsudo(client, message):
     c = await check_chat(message, chat="Owner")
     if not c:
@@ -51,7 +51,7 @@ async def addsudo(client, message):
     await message.reply_text(f"<b>🛡 Added to Sudo Users!</b>\n<b>• ID:</b> <code>{user_id}</code>")
 
 
-@Client.on_message(filters.command("rmchat"))
+@app.on_message(filters.command("rmchat"))
 async def rmchat(client, message):
     c = await check_chat(message, chat="Owner")
     if not c:
@@ -73,7 +73,7 @@ async def rmchat(client, message):
     await message.reply_text("<b>ℹ️ Chat/User is not in the authorized list.</b>")
 
 
-@Client.on_message(filters.command("rmsudo"))
+@app.on_message(filters.command("rmsudo"))
 async def rmsudo(client, message):
     c = await check_chat(message, chat="Owner")
     if not c:
