@@ -1,0 +1,426 @@
+import datetime
+
+import motor.motor_asyncio
+
+try:
+    import certifi
+except Exception:
+    certifi = None
+
+
+class Database:
+
+    def __init__(self, uri, database_name):
+        self._uri = uri
+        self._database_name = database_name
+        self._client = None
+
+    def _ensure_client(self):
+        if self._client is None:
+            kwargs = {"serverSelectionTimeoutMS": 15000}
+            if certifi is not None and (
+                self._uri.startswith("mongodb+srv://") or "tls=true" in self._uri.lower()
+            ):
+                kwargs["tlsCAFile"] = certifi.where()
+            self._client = motor.motor_asyncio.AsyncIOMotorClient(self._uri, **kwargs)
+        return self._client
+
+    @property
+    def db(self):
+        return self._ensure_client()[self._database_name]
+
+    @property
+    def col(self):
+        return self.db.users
+
+    @property
+    def col2(self):
+        return self.db.status
+
+    async def ping(self):
+        await self._ensure_client().admin.command("ping")
+
+    def new_user(self, id):
+        return dict(
+            id=int(id),
+            join_date=datetime.date.today().isoformat(),
+            extensions="MKV",
+            hevc=False,
+            aspect=False,
+            cabac=False,
+            reframe="pass",
+            tune=True,
+            frame="source",
+            audio="aac",
+            sample="source",
+            bitrate="source",
+            bits=False,
+            channels="source",
+            drive=False,
+            preset="sf",
+            metadata=True,
+            hardsub=False,
+            watermark=False,
+            subtitles=True,
+            resolution="OG",
+            upload_as_doc=False,
+            crf=22,
+            resize=False,
+            thumbnail=None,
+            motion_watermark=False,
+            motion_opacity="50",
+        )
+
+    async def add_user(self, id):
+        uid = int(id)
+        if not await self.is_user_exist(uid):
+            user = self.new_user(uid)
+            await self.col.insert_one(user)
+
+    async def is_user_exist(self, id):
+        user = await self.col.find_one({"id": int(id)})
+        return bool(user)
+
+    async def total_users_count(self):
+        return await self.col.count_documents({})
+
+    async def get_all_users(self):
+        return self.col.find({})
+
+    async def delete_user(self, user_id):
+        await self.col.delete_many({"id": int(user_id)})
+
+    async def _get_user(self, id):
+        uid = int(id)
+        user = await self.col.find_one({"id": uid})
+        if not user:
+            await self.add_user(uid)
+            user = await self.col.find_one({"id": uid})
+        return user
+
+    # Upload As Doc
+    async def set_upload_as_doc(self, id, upload_as_doc):
+        await self.col.update_one({"id": int(id)}, {"$set": {"upload_as_doc": upload_as_doc}}, upsert=True)
+
+    async def get_upload_as_doc(self, id):
+        user = await self._get_user(id)
+        return user.get("upload_as_doc", False)
+
+    # Resize
+    async def set_resize(self, id, resize):
+        await self.col.update_one({"id": int(id)}, {"$set": {"resize": resize}}, upsert=True)
+
+    async def get_resize(self, id):
+        user = await self._get_user(id)
+        return user.get("resize", False)
+
+    # Frame
+    async def set_frame(self, id, frame):
+        await self.col.update_one({"id": int(id)}, {"$set": {"frame": frame}}, upsert=True)
+
+    async def get_frame(self, id):
+        user = await self._get_user(id)
+        return user.get("frame", "source")
+
+    # Resolution
+    async def set_resolution(self, id, resolution):
+        await self.col.update_one({"id": int(id)}, {"$set": {"resolution": resolution}}, upsert=True)
+
+    async def get_resolution(self, id):
+        user = await self._get_user(id)
+        return user.get("resolution", "OG")
+
+    # Video Bits
+    async def set_bits(self, id, bits):
+        await self.col.update_one({"id": int(id)}, {"$set": {"bits": bits}}, upsert=True)
+
+    async def get_bits(self, id):
+        user = await self._get_user(id)
+        return user.get("bits", False)
+
+    # Copy Subtitles
+    async def set_subtitles(self, id, subtitles):
+        await self.col.update_one({"id": int(id)}, {"$set": {"subtitles": subtitles}}, upsert=True)
+
+    async def get_subtitles(self, id):
+        user = await self._get_user(id)
+        return user.get("subtitles", True)
+
+    # Sample Rate
+    async def set_samplerate(self, id, sample):
+        await self.col.update_one({"id": int(id)}, {"$set": {"sample": sample}}, upsert=True)
+
+    async def get_samplerate(self, id):
+        user = await self._get_user(id)
+        return user.get("sample", "source")
+
+    # Extensions
+    async def set_extensions(self, id, extensions):
+        await self.col.update_one({"id": int(id)}, {"$set": {"extensions": extensions}}, upsert=True)
+
+    async def get_extensions(self, id):
+        user = await self._get_user(id)
+        return user.get("extensions", "MKV")
+
+    # Bitrate
+    async def set_bitrate(self, id, bitrate):
+        await self.col.update_one({"id": int(id)}, {"$set": {"bitrate": bitrate}}, upsert=True)
+
+    async def get_bitrate(self, id):
+        user = await self._get_user(id)
+        return user.get("bitrate", "source")
+
+    # Reframe
+    async def set_reframe(self, id, reframe):
+        await self.col.update_one({"id": int(id)}, {"$set": {"reframe": reframe}}, upsert=True)
+
+    async def get_reframe(self, id):
+        user = await self._get_user(id)
+        return user.get("reframe", "pass")
+
+    # Audio Codec
+    async def set_audio(self, id, audio):
+        await self.col.update_one({"id": int(id)}, {"$set": {"audio": audio}}, upsert=True)
+
+    async def get_audio(self, id):
+        user = await self._get_user(id)
+        return user.get("audio", "aac")
+
+    # Audio Channels
+    async def set_channels(self, id, channels):
+        await self.col.update_one({"id": int(id)}, {"$set": {"channels": channels}}, upsert=True)
+
+    async def get_channels(self, id):
+        user = await self._get_user(id)
+        return user.get("channels", "source")
+
+    # Metadata Watermark
+    async def set_metadata_w(self, id, metadata):
+        await self.col.update_one({"id": int(id)}, {"$set": {"metadata": metadata}}, upsert=True)
+
+    async def get_metadata_w(self, id):
+        user = await self._get_user(id)
+        return user.get("metadata", True)
+
+    # Static Watermark
+    async def set_watermark(self, id, watermark):
+        await self.col.update_one({"id": int(id)}, {"$set": {"watermark": watermark}}, upsert=True)
+
+    async def get_watermark(self, id):
+        user = await self._get_user(id)
+        return user.get("watermark", False)
+
+    # Motion Watermark
+    async def set_motion_watermark(self, id, motion):
+        await self.col.update_one({"id": int(id)}, {"$set": {"motion_watermark": motion}}, upsert=True)
+
+    async def get_motion_watermark(self, id):
+        user = await self._get_user(id)
+        return user.get("motion_watermark", False)
+
+    # Motion Opacity
+    async def set_motion_opacity(self, id, opacity):
+        await self.col.update_one({"id": int(id)}, {"$set": {"motion_opacity": opacity}}, upsert=True)
+
+    async def get_motion_opacity(self, id):
+        user = await self._get_user(id)
+        return user.get("motion_opacity", "50")
+
+    # Preset
+    async def set_preset(self, id, preset):
+        await self.col.update_one({"id": int(id)}, {"$set": {"preset": preset}}, upsert=True)
+
+    async def get_preset(self, id):
+        user = await self._get_user(id)
+        return user.get("preset", "sf")
+
+    # Hardsub
+    async def set_hardsub(self, id, hardsub):
+        await self.col.update_one({"id": int(id)}, {"$set": {"hardsub": hardsub}}, upsert=True)
+
+    async def get_hardsub(self, id):
+        user = await self._get_user(id)
+        return user.get("hardsub", False)
+
+    # HEVC
+    async def set_hevc(self, id, hevc):
+        await self.col.update_one({"id": int(id)}, {"$set": {"hevc": hevc}}, upsert=True)
+
+    async def get_hevc(self, id):
+        user = await self._get_user(id)
+        return user.get("hevc", False)
+
+    # Tune
+    async def set_tune(self, id, tune):
+        await self.col.update_one({"id": int(id)}, {"$set": {"tune": tune}}, upsert=True)
+
+    async def get_tune(self, id):
+        user = await self._get_user(id)
+        return user.get("tune", True)
+
+    # CABAC
+    async def set_cabac(self, id, cabac):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cabac": cabac}}, upsert=True)
+
+    async def get_cabac(self, id):
+        user = await self._get_user(id)
+        return user.get("cabac", False)
+
+    # Aspect Ratio
+    async def set_aspect(self, id, aspect):
+        await self.col.update_one({"id": int(id)}, {"$set": {"aspect": aspect}}, upsert=True)
+
+    async def get_aspect(self, id):
+        user = await self._get_user(id)
+        return user.get("aspect", False)
+
+    # Google Drive
+    async def set_drive(self, id, drive):
+        await self.col.update_one({"id": int(id)}, {"$set": {"drive": drive}}, upsert=True)
+
+    async def get_drive(self, id):
+        user = await self._get_user(id)
+        return user.get("drive", False)
+
+    # CRF
+    async def get_crf(self, id):
+        user = await self._get_user(id)
+        return user.get("crf", 22)
+
+    async def set_crf(self, id, crf):
+        await self.col.update_one({"id": int(id)}, {"$set": {"crf": crf}}, upsert=True)
+
+    # Process Killed Status
+    async def get_killed_status(self):
+        status = await self.col2.find_one({"id": "killed"})
+        if not status:
+            await self.col2.insert_one({"id": "killed", "status": False})
+            return False
+        return status.get("status", False)
+
+    async def set_killed_status(self, status):
+        await self.col2.update_one({"id": "killed"}, {"$set": {"status": status}}, upsert=True)
+
+    # Auth Chat
+    async def get_chat(self):
+        status = await self.col2.find_one({"id": "auth"})
+        if not status:
+            await self.col2.insert_one({"id": "auth", "chat": ""})
+            return ""
+        return status.get("chat", "")
+
+    async def set_chat(self, chat):
+        await self.col2.update_one({"id": "auth"}, {"$set": {"chat": chat}}, upsert=True)
+
+    # Auth Sudo
+    async def get_sudo(self):
+        status = await self.col2.find_one({"id": "sudo"})
+        if not status:
+            await self.col2.insert_one({"id": "sudo", "sudo_": ""})
+            return ""
+        return status.get("sudo_", "")
+
+    async def set_sudo(self, sudo):
+        await self.col2.update_one({"id": "sudo"}, {"$set": {"sudo_": sudo}}, upsert=True)
+
+    # Thumbnail
+    async def set_thumbnail(self, id, thumbnail):
+        await self.col.update_one({"id": int(id)}, {"$set": {"thumbnail": thumbnail}}, upsert=True)
+
+    async def get_thumbnail(self, id):
+        user = await self._get_user(id)
+        return user.get("thumbnail", None)
+
+    # === /panel Global Bot Settings ===
+
+    # Dynamic Optional Log Channel
+    async def get_log_channel(self):
+        doc = await self.col2.find_one({"id": "panel_config"})
+        if not doc:
+            return None
+        return doc.get("log_channel", None)
+
+    async def set_log_channel(self, chat_id):
+        val = int(chat_id) if chat_id is not None else None
+        await self.col2.update_one(
+            {"id": "panel_config"}, {"$set": {"log_channel": val}}, upsert=True
+        )
+
+    # Dump / Output Channels List
+    async def get_channels_list(self):
+        doc = await self.col2.find_one({"id": "panel_config"})
+        if not doc:
+            return []
+        return doc.get("dump_channels", [])
+
+    async def add_channel(self, chat_id: int, title: str = ""):
+        channels = await self.get_channels_list()
+        cid = int(chat_id)
+        if not any(c.get("id") == cid for c in channels):
+            channels.append({"id": cid, "title": title or str(cid)})
+            await self.col2.update_one(
+                {"id": "panel_config"}, {"$set": {"dump_channels": channels}}, upsert=True
+            )
+            return True
+        return False
+
+    async def remove_channel(self, chat_id: int):
+        channels = await self.get_channels_list()
+        cid = int(chat_id)
+        new_list = [c for c in channels if c.get("id") != cid]
+        changed = len(new_list) != len(channels)
+        if changed:
+            await self.col2.update_one(
+                {"id": "panel_config"}, {"$set": {"dump_channels": new_list}}, upsert=True
+            )
+        return changed
+
+    # Auto-Forward to Dump Channels Toggle
+    async def get_auto_forward(self):
+        doc = await self.col2.find_one({"id": "panel_config"})
+        if not doc:
+            return True
+        return doc.get("auto_forward", True)
+
+    async def set_auto_forward(self, enabled: bool):
+        await self.col2.update_one(
+            {"id": "panel_config"}, {"$set": {"auto_forward": bool(enabled)}}, upsert=True
+        )
+
+    # Public Mode Toggle (allow all users without /addchat)
+    async def get_public_mode(self):
+        doc = await self.col2.find_one({"id": "panel_config"})
+        if not doc:
+            return False
+        return doc.get("public_mode", False)
+
+    async def set_public_mode(self, enabled: bool):
+        await self.col2.update_one(
+            {"id": "panel_config"}, {"$set": {"public_mode": bool(enabled)}}, upsert=True
+        )
+
+    # Custom Global Metadata Tag
+    async def get_custom_metadata(self):
+        doc = await self.col2.find_one({"id": "panel_config"})
+        if not doc:
+            return None
+        return doc.get("custom_metadata", None)
+
+    async def set_custom_metadata(self, text):
+        val = str(text).strip() if text else None
+        await self.col2.update_one(
+            {"id": "panel_config"}, {"$set": {"custom_metadata": val}}, upsert=True
+        )
+
+    # Custom Global Watermark Text
+    async def get_custom_watermark(self):
+        doc = await self.col2.find_one({"id": "panel_config"})
+        if not doc:
+            return None
+        return doc.get("custom_watermark", None)
+
+    async def set_custom_watermark(self, text):
+        val = str(text).strip() if text else None
+        await self.col2.update_one(
+            {"id": "panel_config"}, {"$set": {"custom_watermark": val}}, upsert=True
+        )

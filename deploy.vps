@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# ALONEKINGSTAR — Video Encoder Bot One-Command VPS Deployment Script
+# Channel & Support: https://t.me/ALONEKINGSTARBACKAGAIN (@ALONEKINGSTARBACKAGAIN)
+# ==============================================================================
+# Usage:
+#   export API_ID="123456"
+#   export API_HASH="your_api_hash"
+#   export BOT_TOKEN="123456:ABC..."
+#   export OWNER_ID="123456789"
+#   export MONGO_URI="mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority"
+#   # Optional: LOG_CHANNEL, SUDO_USERS, EVERYONE_CHATS, PORT, etc.
+#   bash deploy.vps
+#
+# Modes:
+#   ACCESS=auto|sudo|nonroot   (default: auto; nonroot NEVER invokes sudo)
+#   SKIP_BUILD=1               (skip docker build if image already exists)
+#   REBUILD_NO_CACHE=1         (force full --no-cache rebuild)
+# ==============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+ACCESS="${ACCESS:-auto}"
+SKIP_BUILD="${SKIP_BUILD:-0}"
+REBUILD_NO_CACHE="${REBUILD_NO_CACHE:-0}"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+log_info()  { echo -e "${CYAN}[ALONEKINGSTAR]${NC} $*"; }
+log_ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
+log_warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+log_err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+echo -e "${BOLD}${CYAN}======================================================${NC}"
+echo -e "${BOLD}${CYAN}  ⚡ ALONEKINGSTAR — Video Encoder Bot VPS Deploy${NC}"
+echo -e "${BOLD}${CYAN}  📢 https://t.me/ALONEKINGSTARBACKAGAIN${NC}"
+echo -e "${BOLD}${CYAN}======================================================${NC}"
+
+# Prerequisite checks
+if ! command -v python3 >/dev/null 2>&1; then
+  log_err "python3 is required on the host to run deploy.vps."
+  exit 1
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  log_err "Docker is not installed or not in PATH. Install Docker first."
+  exit 1
+fi
+
+# ------------------------------------------------------------------------------
+# 1. Resolve ACCESS mode (auto | sudo | nonroot) — NEVER call sudo in nonroot
+# ------------------------------------------------------------------------------
+USE_SUDO=0
+
+case "$ACCESS" in
+  nonroot)
+    if ! docker info >/dev/null 2>&1; then
+      log_err "Cannot access Docker daemon in nonroot mode. Add your user to the 'docker' group or use rootless Docker."
+      exit 1
+    fi
+    USE_SUDO=0
+    log_ok "Access mode: nonroot (no sudo will be used)"
+    ;;
+  sudo)
+    if [[ "$(id -u)" -eq 0 ]]; then
+      USE_SUDO=0
+      log_ok "Access mode: sudo (already running as root)"
+    else
+      if ! command -v sudo >/dev/null 2>&1; then
+        log_err "ACCESS=sudo requested, but 'sudo' is not installed."
+        exit 1
+      fi
+      USE_SUDO=1
+      log_ok "Access mode: sudo"
+    fi
+    ;;
+  auto)
+    if [[ "$(id -u)" -eq 0 ]] || docker info >/dev/null 2>&1; then
+      USE_SUDO=0
+      log_ok "Access mode: auto -> direct docker (no sudo needed)"
+    elif command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
+      USE_SUDO=1
+      log_ok "Access mode: auto -> sudo docker"
+    elif command -v sudo >/dev/null 2>&1; then
+      USE_SUDO=1
+      log_warn "Access mode: auto -> using sudo docker (may prompt for password)"
+    else
+      log_err "Cannot access Docker daemon and 'sudo' is unavailable."
+      exit 1
+    fi
+    ;;
+  *)
+    log_err "Invalid ACCESS='$ACCESS'. Must be one of: auto, sudo, nonroot."
+    exit 1
+    ;;
+esac
+
+run_docker() {
+  if [[ "$USE_SUDO" -eq 1 ]]; then
+    sudo docker "$@"
+  else
+    docker "$@"
+  fi
+}
+
+# Detect Docker Compose (v2 plugin preferred, v1 fallback)
+COMPOSE_MODE=""
+if run_docker compose version >/dev/null 2>&1; then
+  COMPOSE_MODE="v2"
+  COMPOSE_DISPLAY="$([[ "$USE_SUDO" -eq 1 ]] && echo "sudo docker compose" || echo "docker compose")"
+elif command -v docker-compose >/dev/null 2>&1; then
+  COMPOSE_MODE="v1"
+  COMPOSE_DISPLAY="$([[ "$USE_SUDO" -eq 1 ]] && echo "sudo docker-compose" || echo "docker-compose")"
+else
+  log_err "Neither 'docker compose' (v2) nor 'docker-compose' (v1) was found."
+  exit 1
+fi
+
+run_compose() {
+  if [[ "$COMPOSE_MODE" == "v2" ]]; then
+    run_docker compose "$@"
+  else
+    if [[ "$USE_SUDO" -eq 1 ]]; then
+      sudo docker-compose "$@"
+    else
+      docker-compose "$@"
+    fi
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 2. Generate .env with strict priority AND validate credentials in Python
+#    Priority: config.py / defaults  <  existing config.env / .env  <  shell exports
+#    (Never `source .env` in bash so '&' and '$' in MONGO_URI never break!)
+# ------------------------------------------------------------------------------
+_dir_base="$(basename "$SCRIPT_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/-\+/-/g; s/^-//; s/-$//' | cut -c1-28)"
+[[ -z "$_dir_base" ]] && _dir_base="encoder"
+if command -v sha256sum >/dev/null 2>&1; then
+  _dir_hash="$(printf '%s' "$SCRIPT_DIR" | sha256sum | cut -c1-6)"
+elif command -v md5sum >/dev/null 2>&1; then
+  _dir_hash="$(printf '%s' "$SCRIPT_DIR" | md5sum | cut -c1-6)"
+else
+  _dir_hash="$(printf '%s' "$SCRIPT_DIR" | cksum | awk '{print $1}' | cut -c1-6)"
+fi
+DEFAULT_PROJECT_NAME="aks-${_dir_base}-${_dir_hash}"
+
+EVAL_VARS="$(python3 - "$SCRIPT_DIR" "$DEFAULT_PROJECT_NAME" << 'PYEOF'
+import os
+import re
+import shlex
+import sys
+
+script_dir = sys.argv[1]
+default_project = sys.argv[2]
+
+keys = [
+    "API_ID", "API_HASH", "BOT_TOKEN", "OWNER_ID",
+    "MONGO_URI", "SESSION_NAME",
+    "SUDO_USERS", "EVERYONE_CHATS", "LOG_CHANNEL",
+    "DOWNLOAD_DIR", "ENCODE_DIR",
+    "DRIVE_DIR", "INDEX_URL",
+    "UPSTREAM_REPO", "UPSTREAM_BRANCH",
+    "PORT", "COMPOSE_PROJECT_NAME",
+    "CBGRAM_RUST_CORE", "CBGRAM_UVLOOP", "CBGRAM_MAX_CONCURRENT", "CBGRAM_WORKERS",
+]
+
+# Tier 1: Defaults
+merged = {
+    "SESSION_NAME": "ALONEKINGSTAR",
+    "DOWNLOAD_DIR": "downloads/",
+    "ENCODE_DIR": "encodes/",
+    "UPSTREAM_BRANCH": "master",
+    "PORT": "8080",
+    "COMPOSE_PROJECT_NAME": default_project,
+    "CBGRAM_RUST_CORE": "1",
+    "CBGRAM_UVLOOP": "1",
+    "CBGRAM_MAX_CONCURRENT": "16",
+    "CBGRAM_WORKERS": "32",
+}
+
+def strip_outer_quotes(v: str) -> str:
+    v = v.strip()
+    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+        return v[1:-1].strip()
+    return v
+
+# Tier 1b: Optional config.py
+config_py = os.path.join(script_dir, "config.py")
+if os.path.isfile(config_py):
+    ns = {}
+    try:
+        with open(config_py, "r", encoding="utf-8") as f:
+            exec(compile(f.read(), config_py, "exec"), {}, ns)
+        for k in keys:
+            if k in ns and ns[k] is not None and str(ns[k]).strip() != "":
+                merged[k] = strip_outer_quotes(str(ns[k]))
+    except Exception as e:
+        print(f"[WARN] Could not parse config.py: {e}", file=sys.stderr)
+
+def parse_env_file(path):
+    res = {}
+    if not os.path.isfile(path):
+        return res
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = strip_outer_quotes(v)
+            res[k] = v
+    return res
+
+# Tier 2: Existing config.env then .env
+for fname in ("config.env", ".env"):
+    parsed = parse_env_file(os.path.join(script_dir, fname))
+    for k, v in parsed.items():
+        if v != "":
+            merged[k] = v
+
+# Tier 3: Shell-exported environment variables ALWAYS override everything
+for k in keys:
+    if k in os.environ and os.environ[k].strip() != "":
+        merged[k] = strip_outer_quotes(os.environ[k])
+
+# Sanitize COMPOSE_PROJECT_NAME for Docker Compose compatibility
+proj = re.sub(r"[^a-z0-9_-]", "-", merged.get("COMPOSE_PROJECT_NAME", default_project).lower())
+proj = re.sub(r"-+", "-", proj).strip("-_")
+if not proj or not proj[0].isalnum():
+    proj = default_project
+merged["COMPOSE_PROJECT_NAME"] = proj[:48]
+
+# Preserve any extra custom keys from existing .env
+extra = {}
+existing_env = parse_env_file(os.path.join(script_dir, ".env"))
+for k, v in existing_env.items():
+    if k not in keys:
+        extra[k] = strip_outer_quotes(os.environ.get(k, v))
+
+# Write raw KEY=VALUE (compatible with docker compose v2, docker-compose v1, and python-dotenv)
+out_path = os.path.join(script_dir, ".env")
+with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write("# Auto-generated by deploy.vps (ALONEKINGSTAR)\n")
+    f.write("# Priority: config.py/defaults < existing .env < shell exports\n\n")
+    for k in keys:
+        val = str(merged.get(k, "")).replace("\r", "").replace("\n", "")
+        f.write(f"{k}={val}\n")
+    if extra:
+        f.write("\n# Additional preserved variables\n")
+        for k, v in extra.items():
+            val = str(v).replace("\r", "").replace("\n", "")
+            f.write(f"{k}={val}\n")
+
+# Validate required credentials
+required = ["API_ID", "API_HASH", "BOT_TOKEN", "OWNER_ID", "MONGO_URI"]
+missing = [k for k in required if not merged.get(k, "").strip()]
+if missing:
+    print(f"[ERROR] Missing required credential(s): {' '.join(missing)}", file=sys.stderr)
+    print("\nExport the required credentials and re-run:", file=sys.stderr)
+    print('  export API_ID="123456"', file=sys.stderr)
+    print('  export API_HASH="your_api_hash"', file=sys.stderr)
+    print('  export BOT_TOKEN="123456:ABC..."', file=sys.stderr)
+    print('  export OWNER_ID="123456789"', file=sys.stderr)
+    print('  export MONGO_URI="mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority"', file=sys.stderr)
+    print("  bash deploy.vps", file=sys.stderr)
+    print("\n(Optional: LOG_CHANNEL, SUDO_USERS, EVERYONE_CHATS, PORT)", file=sys.stderr)
+    sys.exit(2)
+
+if not re.fullmatch(r"[0-9]+", merged["API_ID"]):
+    print(f"[ERROR] API_ID must be a numeric integer (got: {merged['API_ID']!r}).", file=sys.stderr)
+    sys.exit(2)
+
+if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{20,}", merged["BOT_TOKEN"]):
+    print("[ERROR] BOT_TOKEN format looks invalid (expected '<digits>:<token>').", file=sys.stderr)
+    sys.exit(2)
+
+owner_tokens = merged["OWNER_ID"].replace(",", " ").split()
+if not owner_tokens or not all(re.fullmatch(r"-?[0-9]+", tok) for tok in owner_tokens):
+    print(f"[ERROR] OWNER_ID must be numeric Telegram user ID(s) (got: {merged['OWNER_ID']!r}).", file=sys.stderr)
+    sys.exit(2)
+
+if not (merged["MONGO_URI"].startswith("mongodb://") or merged["MONGO_URI"].startswith("mongodb+srv://")):
+    print("[ERROR] MONGO_URI must start with 'mongodb://' or 'mongodb+srv://'.", file=sys.stderr)
+    sys.exit(2)
+
+port_val = merged.get("PORT", "8080")
+if not re.fullmatch(r"[0-9]+", port_val) or not (1 <= int(port_val) <= 65535):
+    port_val = "8080"
+
+# Output shell-safe assignments ONLY for metadata variables needed by deploy.vps
+print(f"COMPOSE_PROJECT_NAME={shlex.quote(merged['COMPOSE_PROJECT_NAME'])}")
+print(f"PORT={shlex.quote(port_val)}")
+print(f"LOG_CHANNEL_SET={shlex.quote('1' if merged.get('LOG_CHANNEL', '').strip() else '0')}")
+PYEOF
+)" || exit 1
+
+eval "$EVAL_VARS"
+export COMPOSE_PROJECT_NAME PORT
+
+log_ok "Generated & validated .env (COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME})"
+if [[ "$LOG_CHANNEL_SET" == "0" ]]; then
+  log_info "LOG_CHANNEL not set (optional — configure channels anytime via /panel)."
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Auto-pick next free host PORT if configured PORT is already in use
+# ------------------------------------------------------------------------------
+CURRENT_PORT="${PORT:-8080}"
+OWN_CONTAINER="${COMPOSE_PROJECT_NAME}-bot"
+OWN_PORT=""
+
+if run_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${OWN_CONTAINER}"; then
+  OWN_PORT="$(run_docker port "$OWN_CONTAINER" 2>/dev/null | head -n1 | sed -E 's/.*:([0-9]+)$/\1/' || true)"
+fi
+
+is_port_busy() {
+  local p="$1"
+  if [[ -n "$OWN_PORT" && "$p" == "$OWN_PORT" ]]; then
+    return 1
+  fi
+  python3 - "$p" << 'PYEOF'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind(("0.0.0.0", port))
+    sys.exit(1)  # free
+except OSError:
+    sys.exit(0)  # busy
+finally:
+    s.close()
+PYEOF
+}
+
+ORIG_PORT="$CURRENT_PORT"
+while is_port_busy "$CURRENT_PORT"; do
+  CURRENT_PORT=$((CURRENT_PORT + 1))
+  if [[ "$CURRENT_PORT" -gt 65535 ]]; then
+    log_err "No free TCP port found above $ORIG_PORT."
+    exit 1
+  fi
+done
+
+if [[ "$CURRENT_PORT" != "$ORIG_PORT" ]]; then
+  log_warn "Port $ORIG_PORT is in use; auto-selected free port $CURRENT_PORT."
+  export PORT="$CURRENT_PORT"
+  python3 - "$SCRIPT_DIR/.env" "$PORT" << 'PYEOF'
+import sys
+path, port = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.readlines()
+found = False
+for i, line in enumerate(lines):
+    if line.startswith("PORT="):
+        lines[i] = f"PORT={port}\n"
+        found = True
+        break
+if not found:
+    lines.append(f"PORT={port}\n")
+with open(path, "w", encoding="utf-8", newline="\n") as f:
+    f.writelines(lines)
+PYEOF
+else
+  log_ok "Using web health port: $CURRENT_PORT"
+fi
+
+# Ensure mounted host directories exist
+mkdir -p downloads encodes VideoEncoder/utils/extras
+
+# ------------------------------------------------------------------------------
+# 4. Build (with cache by default; SKIP_BUILD=1 skips if local image exists)
+# ------------------------------------------------------------------------------
+IMAGE_TAG="${COMPOSE_PROJECT_NAME}:latest"
+
+if [[ "$SKIP_BUILD" == "1" ]]; then
+  if run_docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+    log_info "SKIP_BUILD=1 set — reusing existing local image ${IMAGE_TAG}."
+  else
+    log_warn "SKIP_BUILD=1 set, but local image ${IMAGE_TAG} does not exist yet. Building once..."
+    run_compose -p "$COMPOSE_PROJECT_NAME" build
+  fi
+elif [[ "$REBUILD_NO_CACHE" == "1" ]]; then
+  log_info "Building Docker image (--no-cache)..."
+  run_compose -p "$COMPOSE_PROJECT_NAME" build --no-cache
+else
+  log_info "Building Docker image (with cache)..."
+  run_compose -p "$COMPOSE_PROJECT_NAME" build
+fi
+
+log_info "Starting container..."
+run_compose -p "$COMPOSE_PROJECT_NAME" up -d --remove-orphans
+
+# ------------------------------------------------------------------------------
+# 5. Post-start Health & Crash Verification
+# ------------------------------------------------------------------------------
+sleep 4
+CONTAINER_STATE="$(run_docker inspect -f '{{.State.Status}}' "$OWN_CONTAINER" 2>/dev/null || echo "unknown")"
+
+if [[ "$CONTAINER_STATE" != "running" ]]; then
+  log_err "Container '${OWN_CONTAINER}' failed to stay running (status: ${CONTAINER_STATE}). Recent logs:"
+  run_compose -p "$COMPOSE_PROJECT_NAME" logs --tail=40 bot || true
+  exit 1
+fi
+
+echo ""
+log_ok "⚡ ALONEKINGSTAR Video Encoder Bot deployed & running!"
+echo -e "  ${BOLD}Project:${NC}    ${COMPOSE_PROJECT_NAME}"
+echo -e "  ${BOLD}Container:${NC}  ${OWN_CONTAINER} (${CONTAINER_STATE})"
+echo -e "  ${BOLD}Health URL:${NC} http://127.0.0.1:${PORT}/"
+echo -e "  ${BOLD}Logs:${NC}       ${COMPOSE_DISPLAY} -p ${COMPOSE_PROJECT_NAME} logs -f bot"
+echo -e "  ${BOLD}Panel:${NC}      Send /panel to your bot in Telegram"
+echo -e "  ${BOLD}Channel:${NC}    https://t.me/ALONEKINGSTARBACKAGAIN (@ALONEKINGSTARBACKAGAIN)"

@@ -1,0 +1,34 @@
+# Core Telegram Engine (cbgram + cbcrypto)
+cbcrypto @ git+https://github.com/abhiadi23/cbcrypto@3cba582
+cbgram @ git+https://github.com/abhiadi23/cbgram@4115b9a
+uvloop
+
+# Required Utilities
+python-dotenv
+hachoir
+beautifulsoup4
+certifi
+
+# DDL
+pySmartDL
+requests
+
+# Database
+dnspython
+motor
+
+# Others
+psutil
+js2py
+cloudscraper
+lk21
+lxml
+httpx
+speedtest-cli
+
+# Google Drive
+google-api-core
+google-auth
+google-api-python-client
+google-auth-httplib2
+google-auth-oauthlib

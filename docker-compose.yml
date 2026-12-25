@@ -1,0 +1,20 @@
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-alonekingstar-encoder}:latest
+    container_name: ${COMPOSE_PROJECT_NAME:-alonekingstar-encoder}-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - PORT=${PORT:-8080}
+      - CBGRAM_RUST_CORE=${CBGRAM_RUST_CORE:-1}
+      - CBGRAM_UVLOOP=${CBGRAM_UVLOOP:-1}
+    ports:
+      - "${PORT:-8080}:${PORT:-8080}"
+    volumes:
+      - ./downloads:/app/downloads
+      - ./encodes:/app/encodes
+      - ./VideoEncoder/utils/extras:/app/VideoEncoder/utils/extras
