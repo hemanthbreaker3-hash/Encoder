@@ -73,6 +73,34 @@ def _cleanup_expired_sessions():
             _cleanup_dir(sess.get("workdir"))
 
 
+
+async def _finish_upload_status(status: Message, origin_msg: Message, label: str = "File"):
+    """Delete status in private DM; in Auth Group, show a compact Delivered-to-DM confirmation."""
+    is_group = bool(
+        getattr(origin_msg, "from_user", None)
+        and getattr(origin_msg, "chat", None)
+        and origin_msg.chat.id != origin_msg.from_user.id
+    )
+    if is_group:
+        mention = origin_msg.from_user.mention if origin_msg.from_user else "User"
+        try:
+            await status.edit_text(
+                f"╭── {bsc(f'✅ {BOT_NAME} • DELIVERED TO DM')}\n"
+                f"│ ▸ {sc('User')}: {mention}\n"
+                f"│ ▸ {sc('Item')}: <code>{html.escape(str(label)[:65])}</code>\n"
+                f"│ ▸ {sc('Check your Private Chat with the bot.')}\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
+                disable_web_page_preview=True,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+
 def _cleanup_dir(path: str):
     if path and os.path.isdir(path):
         shutil.rmtree(path, ignore_errors=True)
@@ -427,10 +455,7 @@ async def trim_command(client: Client, message: Message):
             raise RuntimeError(err[-400:] if err else "FFmpeg trim failed.")
 
         await upload_to_tg(out_path, message, status)
-        try:
-            await status.delete()
-        except Exception:
-            pass
+        await _finish_upload_status(status, message, os.path.basename(out_path))
     except Exception as e:
         LOGGER.error(f"Trim error: {e}")
         await status.edit_text(f"❌ {bsc('TRIM FAILED')}: <code>{html.escape(str(e)[:400])}</code>")
@@ -514,10 +539,7 @@ async def sample_command(client: Client, message: Message):
             )
 
         await upload_to_tg(out_path, message, status)
-        try:
-            await status.delete()
-        except Exception:
-            pass
+        await _finish_upload_status(status, message, os.path.basename(out_path))
     except Exception as e:
         LOGGER.error(f"Sample error: {e}")
         await status.edit_text(f"❌ {bsc('SAMPLE FAILED')}: <code>{html.escape(str(e)[:400])}</code>")
@@ -627,16 +649,22 @@ async def screenshots_command(client: Client, message: Message):
                     else ""
                 )
                 media_group.append(InputMediaPhoto(media=img_path, caption=cap))
-            await client.send_media_group(
-                chat_id=message.chat.id,
-                media=media_group,
-                reply_to_message_id=message.id,
-            )
+            dm_cid = message.from_user.id if message.from_user else message.chat.id
+            is_grp = bool(message.from_user and message.chat and message.chat.id != dm_cid)
+            try:
+                await client.send_media_group(
+                    chat_id=dm_cid,
+                    media=media_group,
+                    **({} if is_grp else {"reply_to_message_id": message.id}),
+                )
+            except Exception:
+                await client.send_media_group(
+                    chat_id=message.chat.id,
+                    media=media_group,
+                    reply_to_message_id=message.id,
+                )
 
-        try:
-            await status.delete()
-        except Exception:
-            pass
+        await _finish_upload_status(status, message, f"Screenshots ({base[:45]})")
     except Exception as e:
         LOGGER.error(f"Screenshots error: {e}")
         await status.edit_text(f"❌ {bsc('SCREENSHOTS FAILED')}: <code>{html.escape(str(e)[:400])}</code>")
@@ -835,10 +863,7 @@ async def rename_command(client: Client, message: Message):
             shutil.copy2(in_path, out_path)
 
         await upload_to_tg(out_path, message, status)
-        try:
-            await status.delete()
-        except Exception:
-            pass
+        await _finish_upload_status(status, message, os.path.basename(out_path))
     except Exception as e:
         LOGGER.error(f"Rename error: {e}")
         await status.edit_text(f"❌ {bsc('RENAME FAILED')}: <code>{html.escape(str(e)[:400])}</code>")
@@ -912,7 +937,7 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
                 await cb.answer("Track not found.", show_alert=True)
                 return
             await cb.answer(f"Extracting {track['lang']} ({track['codec'].upper()})...")
-            await _extract_and_send_track(cb.message, sess["file"], sess["workdir"], track, tid)
+            await _extract_and_send_track(cb.message, sess["file"], sess["workdir"], track, tid, target_uid=cb.from_user.id)
 
         elif action == "extpage":
             page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
@@ -930,7 +955,7 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
                 return
             await cb.answer(f"Extracting {len(sub_items)} subtitle tracks...")
             for tid, track in sub_items:
-                await _extract_and_send_track(cb.message, sess["file"], sess["workdir"], track, tid)
+                await _extract_and_send_track(cb.message, sess["file"], sess["workdir"], track, tid, target_uid=cb.from_user.id)
 
     except Exception as e:
         LOGGER.error(f"Media tools callback error ({action}): {e}")
@@ -940,7 +965,7 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
             pass
 
 
-async def _extract_and_send_track(msg: Message, in_path: str, workdir: str, track: dict, tid: str):
+async def _extract_and_send_track(msg: Message, in_path: str, workdir: str, track: dict, tid: str, target_uid: int | None = None):
     base = os.path.splitext(os.path.basename(in_path))[0]
     codec = track["codec"]
     ext = _CODEC_EXT_MAP.get(codec, "mka" if track["kind"] == "audio" else "srt")
@@ -970,7 +995,13 @@ async def _extract_and_send_track(msg: Message, in_path: str, workdir: str, trac
             f"│ ▸ {sc('Codec')}: <code>{codec.upper()}</code>  •  {sc('Size')}: <code>{humanbytes(os.path.getsize(out_path))}</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
-        await msg.reply_document(document=out_path, caption=cap)
+        if target_uid and msg.chat and msg.chat.id != target_uid:
+            try:
+                await app.send_document(chat_id=target_uid, document=out_path, caption=cap)
+            except Exception:
+                await msg.reply_document(document=out_path, caption=cap)
+        else:
+            await msg.reply_document(document=out_path, caption=cap)
     finally:
         if os.path.isfile(out_path):
             try:
@@ -1833,10 +1864,7 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
                 extra_encoded_path = None
         else:
             await upload_to_tg(final_path, origin_msg, status)
-        try:
-            await status.delete()
-        except Exception:
-            pass
+        await _finish_upload_status(status, origin_msg, os.path.basename(final_path))
     except Exception as e:
         LOGGER.error(f"Merge error: {e}")
         await status.edit_text(f"❌ {bsc('MERGE FAILED')}: <code>{html.escape(str(e)[:400])}</code>")
@@ -2073,10 +2101,7 @@ async def media_tools_collector(client: Client, message: Message):
             raise RuntimeError(err[-400:] if err else f"FFmpeg {mode} mux failed.")
 
         await upload_to_tg(out_path, mux["origin_msg"], status)
-        try:
-            await status.delete()
-        except Exception:
-            pass
+        await _finish_upload_status(status, mux["origin_msg"], os.path.basename(out_path))
     except Exception as e:
         LOGGER.error(f"Mux ({mode}) error: {e}")
         await status.edit_text(f"❌ {bsc('MUX FAILED')}: <code>{html.escape(str(e)[:400])}</code>")

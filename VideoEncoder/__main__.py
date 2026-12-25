@@ -9,6 +9,7 @@ from pyrogram.types import BotCommand
 
 from . import (
     BOT_HANDLE,
+    BOT_LOOP,
     BOT_NAME,
     BOT_URL,
     LOGGER,
@@ -265,6 +266,8 @@ async def main():
 
 
 if __name__ == "__main__":
-    loop = asyncio.new_event_loop()
+    loop = getattr(app, "loop", None) or BOT_LOOP
+    if loop.is_closed():
+        loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     loop.run_until_complete(main())

@@ -7,7 +7,7 @@ import shutil
 import time
 
 from pyrogram import enums
-from pyrogram.errors import BadRequest
+from pyrogram.errors import BadRequest, InputUserDeactivated, PeerIdInvalid, UserIsBlocked
 
 from ... import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, log
 from ..database.access_db import db
@@ -352,46 +352,126 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True):
     return link
 
 
+def _resolve_dm_target(message):
+    """Return (dm_chat_id, is_group_origin) so every upload is delivered to the user's DM, never the Auth Group."""
+    if getattr(message, "from_user", None) and getattr(message.from_user, "id", None):
+        uid = int(message.from_user.id)
+        origin_cid = int(message.chat.id) if getattr(message, "chat", None) else uid
+        return uid, (origin_cid != uid)
+    cid = int(message.chat.id)
+    return cid, False
+
+
+def _is_dm_unreachable_error(exc: Exception) -> bool:
+    if isinstance(exc, (PeerIdInvalid, UserIsBlocked, InputUserDeactivated)):
+        return True
+    msg_up = str(exc).upper()
+    return any(
+        tok in msg_up
+        for tok in ("PEER_ID_INVALID", "USER_IS_BLOCKED", "INPUT_USER_DEACTIVATED", "BOT_INITIATED", "CHAT_WRITE_FORBIDDEN")
+    )
+
+
+async def _notify_dm_unreachable(message, filename: str, channel_link: str = None):
+    mention = message.from_user.mention if getattr(message, "from_user", None) else "User"
+    link_line = (
+        f"│ ▸ {sc('Saved in Channel')}: <a href='{channel_link}'>{sc('Open File')}</a>\n"
+        if channel_link and str(channel_link).startswith("http")
+        else ""
+    )
+    try:
+        await message.reply_text(
+            f"╭── {bsc('⚠️ COULD NOT DELIVER TO YOUR DM')}\n"
+            f"│ ▸ {sc('User')}: {mention}\n"
+            f"│ ▸ {sc('File')}: <code>{html.escape(filename[:65])}</code>\n"
+            f"{link_line}"
+            f"│ ▸ {sc('Please open the bot in Private Chat and press')} <code>/start</code> {sc('so uploads reach your DM.')}\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        pass
+
+
 async def upload_video(
     message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=enums.ParseMode.DISABLED
 ):
-    try:
-        resp = await message.reply_video(
-            new_file,
+    dm_chat_id, is_group_origin = _resolve_dm_target(message)
+    targets = await _get_target_channels()
+    reply_kw = {"reply_to_message_id": message.id} if not is_group_origin else {}
+
+    async def _do_send_video(target_chat, cap_text, pmode, rkw):
+        return await app.send_video(
+            chat_id=target_chat,
+            video=new_file,
             supports_streaming=True,
-            parse_mode=parse_mode,
-            caption=caption,
+            parse_mode=pmode,
+            caption=cap_text,
             thumb=thumb,
             duration=duration,
             width=width,
             height=height,
             progress=progress_for_pyrogram,
-            progress_args=("📤 Uploading Video...", msg, c_time),
+            progress_args=("📤 Uploading Video to DM...", msg, c_time),
+            **rkw,
         )
+
+    resp = None
+    dm_delivered = False
+    try:
+        resp = await _do_send_video(dm_chat_id, caption, parse_mode, reply_kw)
+        dm_delivered = True
     except BadRequest as e:
         if "ENTITY" in str(e).upper() or "PARSE" in str(e).upper():
-            # Fallback to plain text if user wrote malformed HTML tags in custom caption
             plain_cap = re.sub(r"<[^>]+>", "", caption)[:1024]
             parse_mode = enums.ParseMode.DISABLED
             caption = plain_cap
-            resp = await message.reply_video(
-                new_file,
-                supports_streaming=True,
-                parse_mode=parse_mode,
-                caption=caption,
-                thumb=thumb,
-                duration=duration,
-                width=width,
-                height=height,
-                progress=progress_for_pyrogram,
-                progress_args=("📤 Uploading Video...", msg, c_time),
-            )
+            resp = await _do_send_video(dm_chat_id, caption, parse_mode, reply_kw)
+            dm_delivered = True
+        elif _is_dm_unreachable_error(e):
+            dm_delivered = False
         else:
             raise
+    except (PeerIdInvalid, UserIsBlocked, InputUserDeactivated):
+        dm_delivered = False
+
+    if not dm_delivered:
+        if targets:
+            primary_ch = targets[0]
+            try:
+                resp = await _do_send_video(primary_ch, caption, parse_mode, {})
+            except BadRequest as e:
+                if "ENTITY" in str(e).upper() or "PARSE" in str(e).upper():
+                    caption = re.sub(r"<[^>]+>", "", caption)[:1024]
+                    parse_mode = enums.ParseMode.DISABLED
+                    resp = await _do_send_video(primary_ch, caption, parse_mode, {})
+                else:
+                    raise
+            if resp and resp.video:
+                for extra_ch in targets[1:]:
+                    try:
+                        await app.send_video(
+                            extra_ch,
+                            resp.video.file_id,
+                            thumb=thumb,
+                            caption=caption,
+                            duration=duration,
+                            width=width,
+                            height=height,
+                            parse_mode=parse_mode,
+                        )
+                    except Exception as ex:
+                        LOGGER.warning(f"Could not post uploaded video to channel {extra_ch}: {ex}")
+            await _notify_dm_unreachable(message, os.path.basename(new_file), resp.link if resp else None)
+            return resp.link if resp else None
+        await _notify_dm_unreachable(message, os.path.basename(new_file), None)
+        raise RuntimeError(
+            "Cannot send file to your DM (start the bot in private chat with /start first) and no Log/Dump channel is configured."
+        )
 
     if resp and resp.video:
-        for chat_id in await _get_target_channels():
-            if chat_id == message.chat.id:
+        for chat_id in targets:
+            if chat_id == dm_chat_id:
                 continue
             try:
                 await app.send_video(
@@ -411,34 +491,75 @@ async def upload_video(
 
 
 async def upload_doc(message, msg, c_time, caption, new_file, thumb=None, parse_mode=enums.ParseMode.DISABLED):
-    try:
-        resp = await message.reply_document(
-            new_file,
+    dm_chat_id, is_group_origin = _resolve_dm_target(message)
+    targets = await _get_target_channels()
+    reply_kw = {"reply_to_message_id": message.id} if not is_group_origin else {}
+
+    async def _do_send_doc(target_chat, cap_text, pmode, rkw):
+        return await app.send_document(
+            chat_id=target_chat,
+            document=new_file,
             thumb=thumb,
-            caption=caption,
-            parse_mode=parse_mode,
+            caption=cap_text,
+            parse_mode=pmode,
             progress=progress_for_pyrogram,
-            progress_args=("📤 Uploading Document...", msg, c_time),
+            progress_args=("📤 Uploading Document to DM...", msg, c_time),
+            **rkw,
         )
+
+    resp = None
+    dm_delivered = False
+    try:
+        resp = await _do_send_doc(dm_chat_id, caption, parse_mode, reply_kw)
+        dm_delivered = True
     except BadRequest as e:
         if "ENTITY" in str(e).upper() or "PARSE" in str(e).upper():
             plain_cap = re.sub(r"<[^>]+>", "", caption)[:1024]
             parse_mode = enums.ParseMode.DISABLED
             caption = plain_cap
-            resp = await message.reply_document(
-                new_file,
-                thumb=thumb,
-                caption=caption,
-                parse_mode=parse_mode,
-                progress=progress_for_pyrogram,
-                progress_args=("📤 Uploading Document...", msg, c_time),
-            )
+            resp = await _do_send_doc(dm_chat_id, caption, parse_mode, reply_kw)
+            dm_delivered = True
+        elif _is_dm_unreachable_error(e):
+            dm_delivered = False
         else:
             raise
+    except (PeerIdInvalid, UserIsBlocked, InputUserDeactivated):
+        dm_delivered = False
+
+    if not dm_delivered:
+        if targets:
+            primary_ch = targets[0]
+            try:
+                resp = await _do_send_doc(primary_ch, caption, parse_mode, {})
+            except BadRequest as e:
+                if "ENTITY" in str(e).upper() or "PARSE" in str(e).upper():
+                    caption = re.sub(r"<[^>]+>", "", caption)[:1024]
+                    parse_mode = enums.ParseMode.DISABLED
+                    resp = await _do_send_doc(primary_ch, caption, parse_mode, {})
+                else:
+                    raise
+            if resp and resp.document:
+                for extra_ch in targets[1:]:
+                    try:
+                        await app.send_document(
+                            extra_ch,
+                            resp.document.file_id,
+                            thumb=thumb,
+                            caption=caption,
+                            parse_mode=parse_mode,
+                        )
+                    except Exception as ex:
+                        LOGGER.warning(f"Could not post uploaded document to channel {extra_ch}: {ex}")
+            await _notify_dm_unreachable(message, os.path.basename(new_file), resp.link if resp else None)
+            return resp.link if resp else None
+        await _notify_dm_unreachable(message, os.path.basename(new_file), None)
+        raise RuntimeError(
+            "Cannot send file to your DM (start the bot in private chat with /start first) and no Log/Dump channel is configured."
+        )
 
     if resp and resp.document:
-        for chat_id in await _get_target_channels():
-            if chat_id == message.chat.id:
+        for chat_id in targets:
+            if chat_id == dm_chat_id:
                 continue
             try:
                 await app.send_document(
@@ -470,7 +591,7 @@ async def _upload_large_via_user_session(
     """
     Max-speed cbgram User Session upload pipeline for files > 2GB (up to 4GB):
     1. Upload directly to Log Channel (or first Dump Channel) using cbgram User Session.
-    2. Copy the uploaded message from that channel directly to the user's DM / origin chat via Bot.
+    2. Copy the uploaded message from that channel directly to the user's DM (never the Auth Group) via Bot.
     3. Copy to any additional Dump Channels if configured.
     """
     targets = await _get_target_channels()
@@ -544,27 +665,37 @@ async def _upload_large_via_user_session(
     if not uploaded:
         raise RuntimeError("User Session upload returned empty response.")
 
-    # Step 2: Copy from Log/Dump channel straight into the user's DM / chat via Bot
+    # Step 2: Always copy from Log/Dump channel straight into the user's private DM (never into Auth Group)
+    dm_chat_id, is_group_origin = _resolve_dm_target(message)
     user_copy = None
-    if message.chat.id != primary_channel:
+    if dm_chat_id != primary_channel:
         try:
+            copy_kw = {"reply_to_message_id": message.id} if not is_group_origin else {}
             user_copy = await app.copy_message(
-                chat_id=message.chat.id,
+                chat_id=dm_chat_id,
                 from_chat_id=primary_channel,
                 message_id=uploaded.id,
-                reply_to_message_id=message.id,
+                **copy_kw,
             )
         except Exception as e:
-            LOGGER.warning(f"Bot copy_message to user chat {message.chat.id} failed, retrying without reply_to: {e}")
-            user_copy = await app.copy_message(
-                chat_id=message.chat.id,
-                from_chat_id=primary_channel,
-                message_id=uploaded.id,
-            )
+            if _is_dm_unreachable_error(e):
+                LOGGER.warning(f"User DM {dm_chat_id} unreachable for >2GB copy: {e}")
+                await _notify_dm_unreachable(message, os.path.basename(new_file), uploaded.link)
+            else:
+                LOGGER.warning(f"Bot copy_message to user DM {dm_chat_id} failed, retrying plain: {e}")
+                try:
+                    user_copy = await app.copy_message(
+                        chat_id=dm_chat_id,
+                        from_chat_id=primary_channel,
+                        message_id=uploaded.id,
+                    )
+                except Exception as e2:
+                    LOGGER.warning(f"Retry copy_message to user DM {dm_chat_id} failed: {e2}")
+                    await _notify_dm_unreachable(message, os.path.basename(new_file), uploaded.link)
 
     # Step 3: Copy to any remaining dump channels
     for extra_ch in targets[1:]:
-        if extra_ch in (primary_channel, message.chat.id):
+        if extra_ch in (primary_channel, dm_chat_id):
             continue
         try:
             await app.copy_message(

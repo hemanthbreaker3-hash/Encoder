@@ -17,7 +17,7 @@ from ..video_utils.audio_selector import sessions
 from .start import showw_status
 
 
-@app.on_callback_query(~filters.regex("^(status|set_thumb|del_thumb|panel:|uset:|mytask:)"))
+@app.on_callback_query(~filters.regex("^(status|set_thumb|del_thumb|panel:|uset:|mytask:|mtool:)"))
 async def callback_handlers(bot: Client, cb: CallbackQuery):
     try:
         # Close Button

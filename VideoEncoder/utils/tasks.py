@@ -49,7 +49,7 @@ async def on_task_complete():
         elif "/batch" in command:
             await handle_tasks(message, "batch")
         elif "/dl" in command:
-            await handle_tasks(message, "tg")
+            await handle_tasks(message, "url" if parsed["url"] else "tg")
         elif "/af" in command:
             await handle_tasks(message, "af")
         elif command in ("/en", "/encode", "/cm", "/compress"):

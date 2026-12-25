@@ -197,6 +197,17 @@ def resolve_language(code_or_title: Optional[str]) -> Optional[Tuple[str, str]]:
     return None
 
 
+def _lookup_lang(code_or_title: Optional[str]) -> Tuple[str, str]:
+    """Always return a (English, Native) tuple for a language code/title (never None)."""
+    pair = resolve_language(code_or_title)
+    if pair:
+        return pair
+    raw = str(code_or_title or "").strip()
+    if not raw or raw.lower() in _UNKNOWN_CODES:
+        return "Unknown", "Unknown"
+    return raw.upper(), raw.upper()
+
+
 def extract_audio_languages(filepath: str) -> Tuple[str, str]:
     """
     Detect all audio stream languages in `filepath` via ffprobe.

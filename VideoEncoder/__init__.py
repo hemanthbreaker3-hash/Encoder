@@ -178,6 +178,17 @@ logging.getLogger("urllib3").setLevel(logging.WARNING)
 logging.getLogger("pymongo").setLevel(logging.WARNING)
 LOGGER = logging.getLogger(__name__)
 
+# Ensure one canonical asyncio event loop exists BEFORE instantiating cbgram Client
+import asyncio as _asyncio
+
+try:
+    BOT_LOOP = _asyncio.get_event_loop()
+    if BOT_LOOP.is_closed():
+        raise RuntimeError("closed")
+except RuntimeError:
+    BOT_LOOP = _asyncio.new_event_loop()
+    _asyncio.set_event_loop(BOT_LOOP)
+
 # cbgram Client (plugins are explicitly imported in __main__.py via @app decorators)
 app = Client(
     session,

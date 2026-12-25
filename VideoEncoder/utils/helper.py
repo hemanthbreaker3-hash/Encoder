@@ -400,7 +400,8 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
         elif link and str(link).startswith("http"):
             lines.append(f"│ ✅ <b>{sc(q_label)}</b>: <a href='{link}'>{sc('Open File')}</a>")
         else:
-            lines.append(f"│ ✅ <b>{sc(q_label)}</b>: {sc('Uploaded to destination')}")
+            _dm_note = "Sent to your DM" if (getattr(message, "from_user", None) and getattr(message, "chat", None) and message.chat.id != message.from_user.id) else "Uploaded to your DM"
+            lines.append(f"│ ✅ <b>{sc(q_label)}</b>: {sc(_dm_note)}")
     lines.append("│")
     lines.append(f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>")
 

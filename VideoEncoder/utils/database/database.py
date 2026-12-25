@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 
 import motor.motor_asyncio
@@ -14,15 +15,23 @@ class Database:
         self._uri = uri
         self._database_name = database_name
         self._client = None
+        self._client_loop = None
 
     def _ensure_client(self):
-        if self._client is None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if self._client is None or (running_loop is not None and self._client_loop is not running_loop):
             kwargs = {"serverSelectionTimeoutMS": 15000}
+            if running_loop is not None:
+                kwargs["io_loop"] = running_loop
             if certifi is not None and (
                 self._uri.startswith("mongodb+srv://") or "tls=true" in self._uri.lower()
             ):
                 kwargs["tlsCAFile"] = certifi.where()
             self._client = motor.motor_asyncio.AsyncIOMotorClient(self._uri, **kwargs)
+            self._client_loop = running_loop
         return self._client
 
     @property
