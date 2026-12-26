@@ -424,7 +424,7 @@ def parse_command_flags(text: Optional[str]) -> dict:
     if not raw:
         return {
             "cmd": "",
-            "mode": "encode",
+            "mode": "copy",
             "qualities": [None],
             "codec": None,
             "has_flag": False,
@@ -449,7 +449,7 @@ def parse_command_flags(text: Optional[str]) -> dict:
     cmd = parts[0].split("@", 1)[0].lower()
     arg_str = parts[1].strip() if len(parts) > 1 else ""
 
-    mode = "compress" if cmd in ("/cm", "/compress") else "encode"
+    mode = "compress" if cmd in ("/cm", "/compress") else ("encode" if cmd in ("/en", "/encode") else "copy")
     has_flag = cmd in ("/en", "/encode", "/cm", "/compress")
     qualities: List[str] = []
     codec: Optional[str] = None
@@ -546,15 +546,13 @@ def parse_command_flags(text: Optional[str]) -> dict:
             key = low.lstrip("-")
             key_nodot = key.replace(".", "")
 
-            # Codec override
+            # Codec override (only takes effect when -en or -cm is explicitly used)
             if key_nodot in ("h264", "x264", "avc"):
                 codec = "h264"
-                has_flag = True
                 i += 1
                 continue
             if key_nodot in ("h265", "x265", "hevc"):
                 codec = "h265"
-                has_flag = True
                 i += 1
                 continue
 
@@ -744,11 +742,14 @@ def parse_command_flags(text: Optional[str]) -> dict:
 
 def effective_task_mode(parsed: dict) -> str:
     """
-    Lossless copy by default unless -en/-cm/-h.264/-h.265 (/en, /cm) OR -wr (delogo) is active.
-    When -wr is used alone without -en/-cm, runs a single clean encode pass at source resolution.
+    Strictly lossless copy by default.
+    Encodes/compresses ONLY when the user explicitly uses -en/--encode (/en, /encode)
+    or -cm/--compress (/cm, /compress) — or -wr (delogo), which physically requires a video pass.
+    Codec/CRF/preset/quality flags alone without -en or -cm stay lossless copy.
     """
     if parsed.get("has_flag"):
-        return parsed.get("mode", "encode")
+        m = parsed.get("mode")
+        return m if m in ("encode", "compress") else "encode"
     if parsed.get("wr"):
         return "encode"
     return "copy"

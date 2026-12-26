@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import math
 import os
@@ -24,6 +25,33 @@ _BOLD_TAG_RE = re.compile(r"</?(?:b|strong)\s*>", re.IGNORECASE)
 FOUR_GB_LIMIT_BYTES = 3950 * 1024 * 1024
 TARGET_SPLIT_4GB_BYTES = 3800 * 1024 * 1024
 TARGET_SPLIT_2GB_BYTES = 1900 * 1024 * 1024
+# Route every upload > 20 MB via cbgram + User Session (session_string) MTProto max-speed engine
+FAST_SESSION_MIN_BYTES = 20 * 1024 * 1024
+
+_thumb_dl_locks = {}
+
+
+async def _get_cached_custom_thumb(user_id: int, custom_thumb: str):
+    """Download user's custom thumbnail ONCE and reuse from local disk cache (0ms delay on repeat/parallel uploads)."""
+    if not custom_thumb:
+        return None, False
+    cache_dir = os.path.join(download_dir, "thumb_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    key_hash = hashlib.md5(f"{user_id}:{custom_thumb}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+    cached_path = os.path.join(cache_dir, f"u{user_id}_{key_hash}.jpg")
+    if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
+        return cached_path, True
+    lock = _thumb_dl_locks.setdefault(cached_path, asyncio.Lock())
+    async with lock:
+        if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
+            return cached_path, True
+        try:
+            dl = await app.download_media(custom_thumb, file_name=cached_path)
+            if dl and os.path.isfile(dl) and os.path.getsize(dl) > 0:
+                return dl, True
+        except Exception as e:
+            LOGGER.warning(f"Custom thumbnail download failed, falling back to auto-thumb: {e}")
+    return None, False
 
 
 async def _resolve_upload_limit() -> tuple[int, int, str]:
@@ -232,7 +260,7 @@ async def _build_upload_caption(user_id: int, new_file: str, filename: str, dura
     dur_str = TimeFormatter(duration) if duration else "0s"
     res_str = f"{width}x{height}" if width and height else "Source"
     try:
-        v_codecs = get_codec(new_file, channel="v:0")
+        v_codecs = await asyncio.to_thread(get_codec, new_file, "v:0")
         v_raw = v_codecs[0].lower() if v_codecs else ""
         if v_raw in ("hevc", "h265", "libx265"):
             codec_str = "H.265 (HEVC)"
@@ -246,7 +274,7 @@ async def _build_upload_caption(user_id: int, new_file: str, filename: str, dura
         codec_str = "H.264 (AVC)"
 
     try:
-        langs_en, langs_native = extract_audio_languages(new_file)
+        langs_en, langs_native = await asyncio.to_thread(extract_audio_languages, new_file)
     except Exception:
         langs_en, langs_native = "Unknown", "Unknown"
 
@@ -274,7 +302,7 @@ async def _build_upload_caption(user_id: int, new_file: str, filename: str, dura
     return _safe_html_truncate(caption, 1024), enums.ParseMode.HTML
 
 
-async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_video: bool = False, force_doc: bool = False):
+async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_video: bool = False, force_doc: bool = False, progress_callback=None, silent_status: bool = False):
     file_size_check = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
     if _allow_split and file_size_check >= TWO_GB_LIMIT_BYTES:
         # If a User Session is saved but no Log/Dump channel is configured, report the channel error clearly
@@ -333,56 +361,53 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_
 
     c_time = time.time()
     filename = os.path.basename(new_file)
-    duration = get_duration(new_file) or 0
     user_id = message.from_user.id
-
-    custom_thumb = await db.get_thumbnail(user_id)
-    thumb = None
-    if custom_thumb:
-        try:
-            thumb = await app.download_media(
-                custom_thumb,
-                file_name=os.path.join(download_dir, f"{time.time()}.jpg"),
-            )
-        except Exception as e:
-            LOGGER.warning(f"Custom thumbnail download failed, falling back to auto-thumb: {e}")
-            thumb = None
-
-    if not thumb:
-        thumb = get_thumbnail(new_file, download_dir, duration / 4 if duration > 0 else 0)
-
-    width, height = get_width_height(new_file)
-    caption, parse_mode = await _build_upload_caption(user_id, new_file, filename, duration, width, height)
-
-    as_doc = True if force_doc else (False if force_video else (await db.get_upload_as_doc(user_id) is True))
     file_size = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
 
-    # Max Full-Speed cbgram + User Session routing whenever User Session + Log/Dump Channel is active
+    # Run DB fetches and FFprobe metadata in parallel off the event loop (zero MTProto stall)
+    dur_task = asyncio.to_thread(get_duration, new_file)
+    wh_task = asyncio.to_thread(get_width_height, new_file)
+    thumb_id_task = db.get_thumbnail(user_id)
+    as_doc_task = db.get_upload_as_doc(user_id)
+    duration_raw, (width, height), custom_thumb, db_as_doc = await asyncio.gather(
+        dur_task, wh_task, thumb_id_task, as_doc_task
+    )
+    duration = duration_raw or 0
+
+    thumb, thumb_is_cached = await _get_cached_custom_thumb(user_id, custom_thumb)
+    if not thumb:
+        thumb = await asyncio.to_thread(get_thumbnail, new_file, download_dir, duration / 4 if duration > 0 else 0)
+        thumb_is_cached = False
+
+    caption, parse_mode = await _build_upload_caption(user_id, new_file, filename, duration, width, height)
+    as_doc = True if force_doc else (False if force_video else (db_as_doc is True))
+
+    # Every upload > 20 MB routes via User Session (session_string) + cbgram + MTProto max-speed engine
     use_fast_session = False
     if file_size >= TWO_GB_LIMIT_BYTES:
         use_fast_session = True
-    elif file_size >= 5 * 1024 * 1024:
+    elif file_size > FAST_SESSION_MIN_BYTES:
         try:
-            _uc = await get_user_client()
-            _tgts = await _get_target_channels() if _uc is not None else []
+            _uc, _tgts = await asyncio.gather(get_user_client(), _get_target_channels())
             if _uc is not None and _tgts:
                 use_fast_session = True
         except Exception:
             use_fast_session = False
 
-    try:
-        if file_size >= TWO_GB_LIMIT_BYTES:
-            up_lbl = "UPLOADING >2GB (CBGRAM MAX SPEED)"
-        elif use_fast_session:
-            up_lbl = "UPLOADING TO DM (CBGRAM MAX SPEED)"
-        else:
-            up_lbl = "UPLOADING TO DM"
-        update_task(stage="Uploading", filename=filename, percent=0.0, processed="0 B", total=humanbytes(file_size), speed="Starting...", eta="Calculating...")
-        await msg.edit_text(
-            _render_standalone_bar(up_lbl, 0.0, "0 B", humanbytes(file_size), "Starting...", "0s", "Calculating...")
-        )
-    except Exception:
-        pass
+    if not silent_status:
+        try:
+            if file_size >= TWO_GB_LIMIT_BYTES:
+                up_lbl = "UPLOADING >2GB (CBGRAM MAX SPEED)"
+            elif use_fast_session:
+                up_lbl = "UPLOADING >20MB (SESSION CBGRAM MAX)"
+            else:
+                up_lbl = "UPLOADING TO DM"
+            update_task(stage="Uploading", filename=filename, percent=0.0, processed="0 B", total=humanbytes(file_size), speed="Starting...", eta="Calculating...")
+            await msg.edit_text(
+                _render_standalone_bar(up_lbl, 0.0, "0 B", humanbytes(file_size), "Starting...", "0s", "Calculating...")
+            )
+        except Exception:
+            pass
 
     if use_fast_session:
         try:
@@ -398,25 +423,26 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_
                 height=height,
                 parse_mode=parse_mode,
                 as_doc=as_doc,
+                progress_callback=progress_callback,
             )
         except Exception as us_err:
             if file_size >= TWO_GB_LIMIT_BYTES:
                 raise
             LOGGER.warning(f"User Session fast upload fallback to Bot (<2GB): {us_err}")
             if as_doc:
-                link = await upload_doc(message, msg, c_time, caption, new_file, thumb=thumb, parse_mode=parse_mode)
+                link = await upload_doc(message, msg, c_time, caption, new_file, thumb=thumb, parse_mode=parse_mode, progress_callback=progress_callback)
             else:
                 link = await upload_video(
-                    message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=parse_mode
+                    message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=parse_mode, progress_callback=progress_callback
                 )
     elif as_doc:
-        link = await upload_doc(message, msg, c_time, caption, new_file, thumb=thumb, parse_mode=parse_mode)
+        link = await upload_doc(message, msg, c_time, caption, new_file, thumb=thumb, parse_mode=parse_mode, progress_callback=progress_callback)
     else:
         link = await upload_video(
-            message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=parse_mode
+            message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=parse_mode, progress_callback=progress_callback
         )
 
-    if thumb and os.path.isfile(thumb):
+    if thumb and (not thumb_is_cached) and os.path.isfile(thumb):
         try:
             os.remove(thumb)
         except OSError:
@@ -467,11 +493,13 @@ async def _notify_dm_unreachable(message, filename: str, channel_link: str = Non
 
 
 async def upload_video(
-    message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=enums.ParseMode.DISABLED
+    message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=enums.ParseMode.DISABLED, progress_callback=None
 ):
     dm_chat_id, is_group_origin = _resolve_dm_target(message)
     targets = await _get_target_channels()
     reply_kw = {"reply_to_message_id": message.id} if not is_group_origin else {}
+    prog_fn = progress_callback or progress_for_pyrogram
+    prog_args = () if progress_callback else ("📤 Uploading Video to DM...", msg, c_time)
 
     async def _do_send_video(target_chat, cap_text, pmode, rkw):
         return await app.send_video(
@@ -484,8 +512,8 @@ async def upload_video(
             duration=duration,
             width=width,
             height=height,
-            progress=progress_for_pyrogram,
-            progress_args=("📤 Uploading Video to DM...", msg, c_time),
+            progress=prog_fn,
+            progress_args=prog_args,
             **rkw,
         )
 
@@ -563,10 +591,12 @@ async def upload_video(
     return resp.link if resp else None
 
 
-async def upload_doc(message, msg, c_time, caption, new_file, thumb=None, parse_mode=enums.ParseMode.DISABLED):
+async def upload_doc(message, msg, c_time, caption, new_file, thumb=None, parse_mode=enums.ParseMode.DISABLED, progress_callback=None):
     dm_chat_id, is_group_origin = _resolve_dm_target(message)
     targets = await _get_target_channels()
     reply_kw = {"reply_to_message_id": message.id} if not is_group_origin else {}
+    prog_fn = progress_callback or progress_for_pyrogram
+    prog_args = () if progress_callback else ("📤 Uploading Document to DM...", msg, c_time)
 
     async def _do_send_doc(target_chat, cap_text, pmode, rkw):
         return await app.send_document(
@@ -575,8 +605,8 @@ async def upload_doc(message, msg, c_time, caption, new_file, thumb=None, parse_
             thumb=thumb,
             caption=cap_text,
             parse_mode=pmode,
-            progress=progress_for_pyrogram,
-            progress_args=("📤 Uploading Document to DM...", msg, c_time),
+            progress=prog_fn,
+            progress_args=prog_args,
             **rkw,
         )
 
@@ -660,6 +690,7 @@ async def _upload_large_via_user_session(
     height,
     parse_mode=enums.ParseMode.DISABLED,
     as_doc=False,
+    progress_callback=None,
 ):
     """
     Max-speed cbgram User Session upload pipeline for files > 2GB (up to 4GB):
@@ -700,6 +731,8 @@ async def _upload_large_via_user_session(
 
     primary_channel = targets[0]
     label = "🚀 Uploading Doc (cbgram Max Speed)..." if as_doc else "🚀 Uploading Video (cbgram Max Speed)..."
+    prog_fn = progress_callback or progress_for_pyrogram
+    prog_args = () if progress_callback else (label, msg, c_time)
 
     async def _send_to_channel(cap_text, pmode):
         if as_doc:
@@ -709,8 +742,8 @@ async def _upload_large_via_user_session(
                 thumb=thumb,
                 caption=cap_text,
                 parse_mode=pmode,
-                progress=progress_for_pyrogram,
-                progress_args=(label, msg, c_time),
+                progress=prog_fn,
+                progress_args=prog_args,
             )
         return await user_client.send_video(
             chat_id=primary_channel,
@@ -722,8 +755,8 @@ async def _upload_large_via_user_session(
             duration=duration,
             width=width,
             height=height,
-            progress=progress_for_pyrogram,
-            progress_args=(label, msg, c_time),
+            progress=prog_fn,
+            progress_args=prog_args,
         )
 
     try:

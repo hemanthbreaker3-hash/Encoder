@@ -67,8 +67,8 @@ async def start_user_session(session_str: str) -> dict:
             _reset_meta()
 
         # Max Full-Speed cbgram + cbcrypto tuning strictly for User Session client
-        user_max_concurrent = max(24, int(os.getenv("USER_MAX_CONCURRENT_TRANSMISSIONS", "32")), int(max_concurrent or 1))
-        user_workers = max(24, int(os.getenv("USER_WORKERS", "32")), int(workers_count or 1))
+        user_max_concurrent = max(48, int(os.getenv("USER_MAX_CONCURRENT_TRANSMISSIONS", "64")), int(max_concurrent or 1))
+        user_workers = max(48, int(os.getenv("USER_WORKERS", "64")), int(workers_count or 1))
         client = Client(
             "ALONEKINGSTAR_USER_UPLOADER",
             in_memory=True,

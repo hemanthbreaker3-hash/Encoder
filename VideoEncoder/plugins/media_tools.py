@@ -13,7 +13,7 @@ import tarfile
 import urllib.request
 import zipfile
 
-from pyrogram import Client, filters
+from pyrogram import Client, enums, filters
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
@@ -29,6 +29,7 @@ from ..utils.trim_renamer import (
     handle_trim_rename_callback,
     handle_trim_rename_text,
     prompt_trim_rename_before_upload,
+    upload_trim_clips_concurrent,
 )
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
@@ -44,7 +45,7 @@ from ..utils.helper import check_chat, handle_url
 from ..utils.languages import _lookup_lang
 from ..utils.task_tracker import clear_task, progress_buttons, render_live_progress_card, start_task, update_task
 from ..utils.ui_style import bsc, btn, sc
-from ..utils.uploads.telegram import _get_target_channels, upload_to_tg
+from ..utils.uploads.telegram import _get_target_channels, upload_to_tg, upload_via_user_session
 from ..utils.tg_stream_proxy import TelegramStreamProxy
 from ..utils.user_session import get_user_client
 
@@ -72,9 +73,9 @@ _CODEC_EXT_MAP = {
     "ass": "ass",
     "ssa": "ass",
     "webvtt": "vtt",
-    "mov_text": "srt",
+    "mov_text": "mks",
     "hdmv_pgs_subtitle": "sup",
-    "dvd_subtitle": "sub",
+    "dvd_subtitle": "mks",
 }
 
 
@@ -857,30 +858,30 @@ async def trim_command(client: Client, message: Message):
                 pass
             return
 
-        # Step 3: Upload strictly in exact serial sequence (1..N)
-        total_ready = len(confirmed_clips)
-        for seq_i, cl in enumerate(confirmed_clips, start=1):
-            final_clip_path = cl["path"]
-            try:
-                final_clip_path = await apply_trim_clip_rename(cl)
-                try:
-                    await status.edit_text(
-                        f"📤 {bsc(f'UPLOADING CLIP {seq_i}/{total_ready}')}: <code>{html.escape(os.path.basename(final_clip_path))}</code>"
-                    )
-                except Exception:
-                    pass
-                await upload_to_tg(final_clip_path, message, status, force_video=force_vid, force_doc=force_doc)
+        # Step 3: Upload 3 trimmed clips simultaneously at max MTProto speed
+        async def _upload_one_trim_clip(seq_i, cl, final_clip_path, prog_cb):
+            return await upload_to_tg(
+                final_clip_path,
+                message,
+                status,
+                force_video=force_vid,
+                force_doc=force_doc,
+                progress_callback=prog_cb,
+                silent_status=True,
+            )
+
+        batch_results = await upload_trim_clips_concurrent(
+            confirmed_clips,
+            status,
+            _upload_one_trim_clip,
+            concurrency=3,
+        )
+        for _seq_i, _cl, _fname, _link, _err in batch_results:
+            if _err is None:
                 ok_count += 1
-                last_name = os.path.basename(final_clip_path)
-            except Exception as ue:
+                last_name = _fname
+            else:
                 fail_count += 1
-                LOGGER.error(f"Trim clip {seq_i}/{total_ready} upload failed: {ue}")
-            finally:
-                if final_clip_path and os.path.isfile(final_clip_path):
-                    try:
-                        os.remove(final_clip_path)
-                    except OSError:
-                        pass
 
         if total_clips == 1 and ok_count == 1:
             await _finish_upload_status(status, message, last_name)
@@ -1210,15 +1211,20 @@ _EXTRACT_PAGE_SIZE = 8
 
 def _render_extract_page(token: str, sess: dict, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     ordered = sess.get("ordered_tids") or list(sess["tracks"].keys())
-    total_pages = max(1, (len(ordered) + _EXTRACT_PAGE_SIZE - 1) // _EXTRACT_PAGE_SIZE)
+    selected = sess.setdefault("selected", set())
+    total_tracks = len(ordered)
+    total_pages = max(1, (total_tracks + _EXTRACT_PAGE_SIZE - 1) // _EXTRACT_PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
+    sess["page"] = page
     chunk = ordered[page * _EXTRACT_PAGE_SIZE : (page + 1) * _EXTRACT_PAGE_SIZE]
 
     rows = []
     for tid in chunk:
         t = sess["tracks"][tid]
-        style = "primary" if t["kind"] == "audio" else "success"
-        rows.append([btn(t["label"], callback_data=f"mtool:ext:{token}:{tid}", style=style)])
+        is_sel = tid in selected
+        mark = "✅" if is_sel else "⬜"
+        style = "success" if is_sel else "primary"
+        rows.append([btn(f"{mark} {t['label']}", callback_data=f"mtool:ext:{token}:{tid}", style=style)])
 
     if total_pages > 1:
         nav = []
@@ -1229,8 +1235,25 @@ def _render_extract_page(token: str, sess: dict, page: int = 0) -> tuple[str, In
             nav.append(btn("Next ➡️", callback_data=f"mtool:extpage:{token}:{page + 1}", style="primary"))
         rows.append(nav)
 
-    if sess.get("sub_count", 0) > 1:
-        rows.append([btn(f"📦 Extract All Subtitles ({sess['sub_count']})", callback_data=f"mtool:extallsub:{token}", style="success")])
+    # Quick multi-select controls
+    sel_count = len(selected)
+    all_selected = total_tracks > 0 and sel_count >= total_tracks
+    quick_row = []
+    if all_selected:
+        quick_row.append(btn("⬜ Deselect All", callback_data=f"mtool:extclr:{token}", style="danger"))
+    else:
+        quick_row.append(btn(f"✅ Select All ({total_tracks})", callback_data=f"mtool:extselall:{token}", style="primary"))
+    if sess.get("audio_count", 0) > 0 and sess.get("sub_count", 0) > 0:
+        rows.append(quick_row)
+        rows.append([
+            btn(f"🎵 All Audio ({sess['audio_count']})", callback_data=f"mtool:extselaud:{token}", style="primary"),
+            btn(f"💬 All Subs ({sess['sub_count']})", callback_data=f"mtool:extselsub:{token}", style="primary"),
+        ])
+    else:
+        rows.append(quick_row)
+
+    done_lbl = f"🚀 Done — Extract Selected ({sel_count})" if sel_count > 0 else "🚀 Done — Select Tracks First"
+    rows.append([btn(done_lbl, callback_data=f"mtool:extdone:{token}", style="success")])
     rows.append([btn("✖️ Close & Clean", callback_data=f"mtool:close:{token}", style="danger")])
 
     page_lbl = f" • {sc('Page')} <code>{page + 1}/{total_pages}</code>" if total_pages > 1 else ""
@@ -1238,7 +1261,8 @@ def _render_extract_page(token: str, sess: dict, page: int = 0) -> tuple[str, In
         f"╭── {bsc(f'🎛 {BOT_NAME} • TRACK EXTRACTOR')}\n"
         f"│ ▸ {sc('File')}: <code>{html.escape(os.path.basename(sess['file'])[:65])}</code>\n"
         f"│ ▸ {sc('Audio Tracks')}: <code>{sess.get('audio_count', 0)}</code>  •  {sc('Subtitles')}: <code>{sess.get('sub_count', 0)}</code>{page_lbl}\n"
-        f"│ {sc('Tap any track below to extract losslessly (valid for 10 min).')}\n"
+        f"│ ▸ {sc('Selected')}: <code>{sel_count}/{total_tracks}</code>  •  {sc('Mode')}: <code>100% Lossless Copy (Zero Encode)</code>\n"
+        f"│ {sc('Select tracks (or tap Select All), then click Done to start extracting.')}\n"
         f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
     )
     return text, InlineKeyboardMarkup(rows)
@@ -1257,7 +1281,7 @@ async def extract_command(client: Client, message: Message):
             f"╭── {bsc('🎛 AUDIO & SUBTITLE EXTRACTOR')}\n"
             f"│ {sc('Reply to any video/file or pass a direct link with')} <code>/extract</code>\n"
             f"│ ▸ <code>/extract https://link/video.mkv</code>\n"
-            f"│ {sc('Tap any Audio or Subtitle track button to extract it losslessly.')}\n"
+            f"│ {sc('Select tracks (or Select All), then tap Done — 100% lossless copy, zero encode.')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
@@ -1317,10 +1341,14 @@ async def extract_command(client: Client, message: Message):
         _MTOOL_SESSIONS[token] = {
             "type": "extract",
             "uid": message.from_user.id,
+            "origin_msg": message,
             "file": in_path,
             "workdir": workdir,
             "tracks": tracks,
             "ordered_tids": ordered_tids,
+            "selected": set(),
+            "page": 0,
+            "running": False,
             "audio_count": len(a_streams),
             "sub_count": len(s_streams),
             "expires": time.time() + _MTOOL_TTL,
@@ -1471,15 +1499,97 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
                 await cb.message.reply_document(document=doc, caption=mi_cap)
 
         elif action == "ext":
+            if sess.get("running"):
+                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                return
             tid = parts[3] if len(parts) > 3 else ""
             track = sess["tracks"].get(tid)
             if not track:
                 await cb.answer("Track not found.", show_alert=True)
                 return
-            await cb.answer(f"Extracting {track['lang']} ({track['codec'].upper()})...")
-            await _extract_and_send_track(cb.message, sess["file"], sess["workdir"], track, tid, target_uid=cb.from_user.id)
+            sess["expires"] = time.time() + _MTOOL_TTL
+            selected = sess.setdefault("selected", set())
+            if tid in selected:
+                selected.remove(tid)
+                await cb.answer(f"Deselected {tid.upper()}")
+            else:
+                selected.add(tid)
+                await cb.answer(f"Selected {tid.upper()} ({len(selected)} total)")
+            text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
+            try:
+                await cb.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
+
+        elif action == "extselall":
+            if sess.get("running"):
+                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                return
+            sess["expires"] = time.time() + _MTOOL_TTL
+            sess["selected"] = set(sess.get("ordered_tids") or sess["tracks"].keys())
+            await cb.answer(f"Selected all {len(sess['selected'])} tracks!")
+            text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
+            try:
+                await cb.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
+
+        elif action == "extclr":
+            if sess.get("running"):
+                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                return
+            sess["expires"] = time.time() + _MTOOL_TTL
+            sess["selected"] = set()
+            await cb.answer("Cleared selection.")
+            text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
+            try:
+                await cb.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
+
+        elif action == "extselaud":
+            if sess.get("running"):
+                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                return
+            sess["expires"] = time.time() + _MTOOL_TTL
+            selected = sess.setdefault("selected", set())
+            aud_tids = {tid for tid, t in sess["tracks"].items() if t["kind"] == "audio"}
+            if aud_tids and aud_tids.issubset(selected):
+                selected -= aud_tids
+                await cb.answer("Deselected all audio tracks.")
+            else:
+                selected |= aud_tids
+                await cb.answer(f"Selected all {len(aud_tids)} audio tracks!")
+            text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
+            try:
+                await cb.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
+
+        elif action == "extselsub":
+            if sess.get("running"):
+                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                return
+            sess["expires"] = time.time() + _MTOOL_TTL
+            selected = sess.setdefault("selected", set())
+            sub_tids = {tid for tid, t in sess["tracks"].items() if t["kind"] == "subtitle"}
+            if sub_tids and sub_tids.issubset(selected):
+                selected -= sub_tids
+                await cb.answer("Deselected all subtitle tracks.")
+            else:
+                selected |= sub_tids
+                await cb.answer(f"Selected all {len(sub_tids)} subtitle tracks!")
+            text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
+            try:
+                await cb.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                pass
 
         elif action == "extpage":
+            if sess.get("running"):
+                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                return
+            sess["expires"] = time.time() + _MTOOL_TTL
             page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
             text, kb = _render_extract_page(token, sess, page=page)
             await cb.answer()
@@ -1488,14 +1598,32 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
             except Exception:
                 pass
 
+        elif action == "extdone":
+            if sess.get("running"):
+                await cb.answer("⏳ Extraction already running...", show_alert=True)
+                return
+            ordered = sess.get("ordered_tids") or list(sess["tracks"].keys())
+            selected = sess.get("selected") or set()
+            chosen_tids = [tid for tid in ordered if tid in selected and tid in sess["tracks"]]
+            if not chosen_tids:
+                await cb.answer("⚠️ Select at least 1 track (or tap Select All) first!", show_alert=True)
+                return
+            sess["running"] = True
+            await cb.answer(f"🚀 Extracting {len(chosen_tids)} track(s) losslessly (zero encode)...")
+            await _extract_selected_tracks(cb.message, token, sess, chosen_tids, target_uid=cb.from_user.id)
+
         elif action == "extallsub":
-            sub_items = [(tid, t) for tid, t in sess["tracks"].items() if t["kind"] == "subtitle"]
-            if not sub_items:
+            if sess.get("running"):
+                await cb.answer("⏳ Extraction already running...", show_alert=True)
+                return
+            ordered = sess.get("ordered_tids") or list(sess["tracks"].keys())
+            sub_tids = [tid for tid in ordered if sess["tracks"].get(tid, {}).get("kind") == "subtitle"]
+            if not sub_tids:
                 await cb.answer("No subtitles available.", show_alert=True)
                 return
-            await cb.answer(f"Extracting {len(sub_items)} subtitle tracks...")
-            for tid, track in sub_items:
-                await _extract_and_send_track(cb.message, sess["file"], sess["workdir"], track, tid, target_uid=cb.from_user.id)
+            sess["running"] = True
+            await cb.answer(f"🚀 Extracting {len(sub_tids)} subtitle track(s) losslessly...")
+            await _extract_selected_tracks(cb.message, token, sess, sub_tids, target_uid=cb.from_user.id)
 
     except Exception as e:
         LOGGER.error(f"Media tools callback error ({action}): {e}")
@@ -1505,43 +1633,179 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
             pass
 
 
-async def _extract_and_send_track(msg: Message, in_path: str, workdir: str, track: dict, tid: str, target_uid: int | None = None):
+async def _send_extracted_track_file(
+    status_msg: Message,
+    origin_msg: Message,
+    out_path: str,
+    track: dict,
+    tid: str,
+    target_uid: int | None = None,
+):
+    fsize = os.path.getsize(out_path)
+    kind_upper = track["kind"].upper()
+    cap = (
+        f"╭── {bsc(f'🎛 EXTRACTED {kind_upper} TRACK')}\n"
+        f"│ ▸ {sc('Track')}: <code>{tid.upper()}</code>  •  {sc('Language')}: <code>{html.escape(track['lang'])}</code>\n"
+        f"│ ▸ {sc('Codec')}: <code>{track['codec'].upper()}</code>  •  {sc('Size')}: <code>{humanbytes(fsize)}</code>\n"
+        f"│ ▸ {sc('Mode')}: <code>100% Lossless Copy (Zero Encode)</code>\n"
+        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+    )
+    # Route >20 MB extracted tracks via User Session (cbgram + MTProto max speed) when configured
+    if fsize > 20 * 1024 * 1024:
+        user_client = await get_user_client()
+        targets = await _get_target_channels()
+        if user_client and targets:
+            await upload_via_user_session(
+                origin_msg or status_msg,
+                status_msg,
+                out_path,
+                cap,
+                time.time(),
+                thumb=None,
+                as_doc=True,
+                parse_mode=enums.ParseMode.HTML,
+            )
+            return
+
+    if target_uid and status_msg.chat and status_msg.chat.id != target_uid:
+        try:
+            await app.send_document(chat_id=target_uid, document=out_path, caption=cap)
+            return
+        except Exception:
+            pass
+    await status_msg.reply_document(document=out_path, caption=cap)
+
+
+async def _extract_single_track_lossless(in_path: str, workdir: str, track: dict, tid: str) -> str:
+    """Strictly lossless (-c copy) single-track extraction with .mka/.mks container fallback. Never re-encodes."""
     base = os.path.splitext(os.path.basename(in_path))[0]
     codec = track["codec"]
-    ext = _CODEC_EXT_MAP.get(codec, "mka" if track["kind"] == "audio" else "srt")
+    default_ext = "mka" if track["kind"] == "audio" else "mks"
+    ext = _CODEC_EXT_MAP.get(codec, default_ext)
     out_name = _sanitize_filename(f"{base}_{tid}_{track['lang']}.{ext}")
     out_path = os.path.join(workdir, out_name)
 
-    cmd = [
-        "ffmpeg", "-hide_banner", "-y",
-        "-i", in_path,
-        "-map", f"0:{track['stream_index']}",
-    ]
-    if track["kind"] == "subtitle" and codec in ("mov_text", "subrip", "srt"):
-        cmd += ["-c:s", "srt"]
-    else:
-        cmd += ["-c", "copy"]
-    cmd.append(out_path)
-
+    strip_flags = ["-vn", "-sn", "-c:a", "copy"] if track["kind"] == "audio" else ["-vn", "-an", "-c:s", "copy"]
+    cmd = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", f"0:{track['stream_index']}", *strip_flags, out_path]
     rc, _, err = await _run_cmd(cmd, timeout=300)
-    if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-        raise RuntimeError(err[-250:] if err else f"Failed to extract track {tid}.")
+    if rc == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        return out_path
+
+    # Clean partial output and retry lossless stream copy into Matroska (.mka/.mks) — still ZERO re-encoding
+    if os.path.isfile(out_path):
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+    if ext != default_ext:
+        fallback_name = _sanitize_filename(f"{base}_{tid}_{track['lang']}.{default_ext}")
+        fallback_path = os.path.join(workdir, fallback_name)
+        cmd_fb = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", f"0:{track['stream_index']}", *strip_flags, fallback_path]
+        rc2, _, err2 = await _run_cmd(cmd_fb, timeout=300)
+        if rc2 == 0 and os.path.isfile(fallback_path) and os.path.getsize(fallback_path) > 0:
+            return fallback_path
+        err = err2 or err
+    raise RuntimeError(err[-250:] if err else f"Failed to stream-copy track {tid}.")
+
+
+async def _extract_selected_tracks(
+    status_msg: Message,
+    token: str,
+    sess: dict,
+    chosen_tids: list[str],
+    target_uid: int | None = None,
+):
+    in_path = sess["file"]
+    workdir = sess["workdir"]
+    origin_msg = sess.get("origin_msg") or status_msg
+    base = os.path.splitext(os.path.basename(in_path))[0]
+    total = len(chosen_tids)
 
     try:
-        kind_upper = track["kind"].upper()
-        cap = (
-            f"╭── {bsc(f'🎛 EXTRACTED {kind_upper} TRACK')}\n"
-            f"│ ▸ {sc('Track')}: <code>{tid.upper()}</code>  •  {sc('Language')}: <code>{html.escape(track['lang'])}</code>\n"
-            f"│ ▸ {sc('Codec')}: <code>{codec.upper()}</code>  •  {sc('Size')}: <code>{humanbytes(os.path.getsize(out_path))}</code>\n"
-            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
-        )
-        if target_uid and msg.chat and msg.chat.id != target_uid:
+        try:
+            await status_msg.edit_text(
+                f"╭── {bsc(f'🎛 {BOT_NAME} • EXTRACTING TRACKS')}\n"
+                f"│ ▸ {sc('Selected')}: <code>{total} track(s)</code>\n"
+                f"│ ▸ {sc('Mode')}: <code>100% Lossless Copy (Zero Re-Encode)</code>\n"
+                f"│ ▸ {sc('Status')}: <code>Demuxing streams...</code>\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+            )
+        except Exception:
+            pass
+
+        # Fast single-pass FFmpeg demux (-i once, -c copy for all selected tracks)
+        planned: list[tuple[str, dict, str]] = []
+        multi_cmd = ["ffmpeg", "-hide_banner", "-y", "-i", in_path]
+        for tid in chosen_tids:
+            track = sess["tracks"][tid]
+            default_ext = "mka" if track["kind"] == "audio" else "mks"
+            ext = _CODEC_EXT_MAP.get(track["codec"], default_ext)
+            out_name = _sanitize_filename(f"{base}_{tid}_{track['lang']}.{ext}")
+            out_path = os.path.join(workdir, out_name)
+            planned.append((tid, track, out_path))
+            strip_flags = ["-vn", "-sn", "-c:a", "copy"] if track["kind"] == "audio" else ["-vn", "-an", "-c:s", "copy"]
+            multi_cmd += ["-map", f"0:{track['stream_index']}", *strip_flags, out_path]
+
+        await _run_cmd(multi_cmd, timeout=max(300, total * 120))
+
+        # Verify each extracted track; retry any missing track individually with lossless .mka/.mks fallback
+        ready: list[tuple[str, dict, str]] = []
+        failed: list[str] = []
+        for tid, track, out_path in planned:
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                ready.append((tid, track, out_path))
+                continue
             try:
-                await app.send_document(chat_id=target_uid, document=out_path, caption=cap)
+                fixed_path = await _extract_single_track_lossless(in_path, workdir, track, tid)
+                ready.append((tid, track, fixed_path))
+            except Exception as ex:
+                LOGGER.warning(f"Extract track {tid} failed: {ex}")
+                failed.append(f"{tid.upper()} ({track['lang']})")
+
+        # Upload all extracted tracks sequentially with live status updates
+        sent_count = 0
+        for idx, (tid, track, out_path) in enumerate(ready, 1):
+            try:
+                await status_msg.edit_text(
+                    f"╭── {bsc(f'📤 {BOT_NAME} • UPLOADING TRACKS ({idx}/{len(ready)})')}\n"
+                    f"│ ▸ {sc('Current')}: <code>{tid.upper()} • {html.escape(track['lang'])} ({track['codec'].upper()})</code>\n"
+                    f"│ ▸ {sc('Size')}: <code>{humanbytes(os.path.getsize(out_path))}</code>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                )
             except Exception:
-                await msg.reply_document(document=out_path, caption=cap)
-        else:
-            await msg.reply_document(document=out_path, caption=cap)
+                pass
+            try:
+                await _send_extracted_track_file(status_msg, origin_msg, out_path, track, tid, target_uid=target_uid)
+                sent_count += 1
+            except Exception as up_err:
+                LOGGER.error(f"Upload extracted track {tid} failed: {up_err}")
+                failed.append(f"{tid.upper()} (upload error)")
+            finally:
+                if os.path.isfile(out_path):
+                    try:
+                        os.remove(out_path)
+                    except OSError:
+                        pass
+
+        fail_line = f"\n│ ▸ {sc('Failed')}: <code>{html.escape(', '.join(failed[:5]))}</code>" if failed else ""
+        try:
+            await status_msg.edit_text(
+                f"╭── {bsc(f'✅ {BOT_NAME} • EXTRACT COMPLETE')}\n"
+                f"│ ▸ {sc('Extracted')}: <code>{sent_count}/{total} track(s)</code>\n"
+                f"│ ▸ {sc('Mode')}: <code>100% Lossless Copy (Zero Re-Encode)</code>{fail_line}\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+            )
+        except Exception:
+            pass
+    finally:
+        _MTOOL_SESSIONS.pop(token, None)
+        _cleanup_dir(workdir)
+
+
+async def _extract_and_send_track(msg: Message, in_path: str, workdir: str, track: dict, tid: str, target_uid: int | None = None):
+    out_path = await _extract_single_track_lossless(in_path, workdir, track, tid)
+    try:
+        await _send_extracted_track_file(msg, msg, out_path, track, tid, target_uid=target_uid)
     finally:
         if os.path.isfile(out_path):
             try:

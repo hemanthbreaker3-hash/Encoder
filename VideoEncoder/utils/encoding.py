@@ -224,7 +224,7 @@ async def encode(
     message,
     msg,
     audio_map=None,
-    mode="encode",
+    mode="copy",
     res_override=None,
     pass_info=None,
     custom_name=None,

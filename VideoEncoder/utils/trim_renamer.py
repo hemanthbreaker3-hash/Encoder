@@ -371,3 +371,123 @@ async def apply_trim_clip_rename(clip: dict) -> str:
     os.rename(src_path, dst_path)
     clip["path"] = dst_path
     return dst_path
+
+
+async def upload_trim_clips_concurrent(
+    confirmed_clips: List[dict],
+    status_msg: Message,
+    upload_coro_factory,
+    concurrency: int = 3,
+) -> List[tuple]:
+    """
+    Upload trimmed clips with up to `concurrency` (default 3) simultaneous uploads at max speed,
+    rendering a single unified non-blocking 3-slot live progress card so Telegram rate limits
+    never stall MTProto transfers.
+
+    `upload_coro_factory(seq_i, clip, final_path, progress_cb)` -> awaitable returning upload link.
+    Returns results sorted in exact serial order: [(seq_i, clip, final_name, link, err_str_or_None), ...]
+    """
+    total_ready = len(confirmed_clips)
+    if total_ready == 0:
+        return []
+
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+    active_slots: Dict[int, dict] = {}
+    done_count = 0
+    fail_count = 0
+    results: List[tuple] = [None] * total_ready
+    stop_event = asyncio.Event()
+
+    def _render_batch_card() -> str:
+        hdr = f"🚀 {BOT_NAME} • UPLOADING {min(concurrency, total_ready)} CLIPS SIMULTANEOUSLY ({done_count}/{total_ready} DONE)"
+        lines = [f"╭── {bsc(hdr)}"]
+        if active_slots:
+            for s_idx in sorted(active_slots.keys()):
+                st = active_slots[s_idx]
+                pct = st.get("pct", 0.0)
+                blocks = 10
+                filled = max(0, min(blocks, int(round((pct / 100.0) * blocks))))
+                bar = "■" * filled + "□" * (blocks - filled)
+                spd = st.get("spd", "Starting...")
+                nm = html.escape(st.get("name", f"Clip {s_idx}")[:34])
+                lines.append(f"│ ▸ <code>#{s_idx}</code> <code>{nm}</code>")
+                lines.append(f"│   <code>[{bar}] {pct:.1f}%</code> • <code>{spd}</code>")
+        else:
+            lines.append(f"│ ▸ {sc('Preparing next clips...')}")
+        if fail_count:
+            lines.append(f"│ ▸ {sc('Failed')}: <code>{fail_count}</code>")
+        lines.append(f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>")
+        return "\n".join(lines)
+
+    async def _card_refresher():
+        last_text = ""
+        while not stop_event.is_set():
+            txt = _render_batch_card()
+            if txt != last_text:
+                last_text = txt
+                try:
+                    await status_msg.edit_text(txt, disable_web_page_preview=True)
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=3.5)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _upload_one(seq_i: int, cl: dict):
+        nonlocal done_count, fail_count
+        async with sem:
+            final_path = cl["path"]
+            final_name = cl["name"]
+            start_t = time.time()
+            active_slots[seq_i] = {
+                "name": final_name,
+                "pct": 0.0,
+                "spd": "Starting...",
+            }
+
+            async def _prog_cb(current, total):
+                now = time.time()
+                diff = max(0.1, now - start_t)
+                pct = (current * 100.0 / total) if total > 0 else 0.0
+                spd = f"{_humanbytes(int(current / diff))}/s"
+                slot = active_slots.get(seq_i)
+                if slot is not None:
+                    slot["pct"] = pct
+                    slot["spd"] = spd
+
+            try:
+                final_path = await apply_trim_clip_rename(cl)
+                final_name = os.path.basename(final_path)
+                if seq_i in active_slots:
+                    active_slots[seq_i]["name"] = final_name
+                link = await upload_coro_factory(seq_i, cl, final_path, _prog_cb)
+                done_count += 1
+                results[seq_i - 1] = (seq_i, cl, final_name, link, None)
+            except Exception as ue:
+                fail_count += 1
+                LOGGER.error(f"Concurrent trim clip {seq_i}/{total_ready} upload failed: {ue}")
+                results[seq_i - 1] = (seq_i, cl, final_name, None, str(ue))
+            finally:
+                active_slots.pop(seq_i, None)
+                if final_path and os.path.isfile(final_path):
+                    try:
+                        os.remove(final_path)
+                    except OSError:
+                        pass
+
+    refresher = asyncio.create_task(_card_refresher())
+    try:
+        tasks = [
+            asyncio.create_task(_upload_one(seq_i, cl))
+            for seq_i, cl in enumerate(confirmed_clips, start=1)
+        ]
+        await asyncio.gather(*tasks)
+    finally:
+        stop_event.set()
+        try:
+            await refresher
+        except Exception:
+            pass
+
+    return [r for r in results if r is not None]

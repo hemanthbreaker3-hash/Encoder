@@ -25,7 +25,7 @@ from .display_progress import TimeFormatter, _render_standalone_bar
 from .encoding import encode, extract_subs, get_last_encode_error
 import json
 from .task_tracker import get_active_task, progress_buttons, render_live_progress_card, update_task
-from .trim_renamer import apply_trim_clip_rename, prompt_trim_rename_before_upload
+from .trim_renamer import prompt_trim_rename_before_upload, upload_trim_clips_concurrent
 from .ui_style import bsc, btn, sc
 from .uploads import upload_worker
 
@@ -289,12 +289,13 @@ async def handle_url(url: str, target_path: str, msg, auto_name: bool = False) -
     return final_path
 
 
-async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", qualities=None, custom_name=None, codec_override=None, task_opts=None):
+async def handle_encode(filepath, message, msg, audio_map=None, mode="copy", qualities=None, custom_name=None, codec_override=None, task_opts=None):
     """
-    Encode or compress `filepath` for one or multiple target qualities (e.g. ['480', '720']),
+    Process `filepath` (lossless copy by default; encodes/compresses only when mode is
+    'encode' or 'compress' via -en/-cm) for one or multiple target qualities,
     uploading each finished output to the user's destination before cleaning up.
     """
-    if not qualities:
+    if mode == "copy" or not qualities:
         qualities = [None]
 
     user_id = message.from_user.id if message.from_user else message.chat.id
@@ -464,48 +465,31 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
                     pass
                 return None
 
-            total_ready = len(confirmed_clips)
-            for seq_i, cl in enumerate(confirmed_clips, start=1):
-                clip_path = cl["path"]
+            async def _upload_one_inline_trim(seq_i, cl, clip_path, prog_cb):
+                _up_as = cl.get("upload_as")
+                return await upload_worker(
+                    clip_path,
+                    message,
+                    msg,
+                    force_video=(_up_as == "video"),
+                    force_doc=(_up_as == "doc"),
+                    progress_callback=prog_cb,
+                    silent_status=True,
+                )
+
+            batch_results = await upload_trim_clips_concurrent(
+                confirmed_clips,
+                msg,
+                _upload_one_inline_trim,
+                concurrency=3,
+            )
+            for seq_i, cl, _fname, link, err in batch_results:
                 q_lbl = cl.get("q_label") or f"Clip {seq_i}"
-                p_info = f"{seq_i}/{total_ready}" if total_ready > 1 else None
-                try:
-                    clip_path = await apply_trim_clip_rename(cl)
-                    try:
-                        await msg.edit(
-                            f"╭── {bsc(f'📤 {BOT_NAME} • UPLOADING ({seq_i}/{total_ready})')}\n"
-                            f"│ ▸ {sc('Item')}: <code>{html.escape(q_lbl)}</code>\n"
-                            f"│ ▸ {sc('File')}: <code>{html.escape(os.path.basename(clip_path))}</code>\n"
-                            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
-                        )
-                    except Exception:
-                        pass
-                    update_task(
-                        stage="Uploading",
-                        filename=os.path.basename(clip_path),
-                        quality=q_lbl,
-                        pass_info=p_info,
-                        percent=0.0,
-                    )
-                    _up_as = cl.get("upload_as")
-                    link = await upload_worker(
-                        clip_path,
-                        message,
-                        msg,
-                        force_video=(_up_as == "video"),
-                        force_doc=(_up_as == "doc"),
-                    )
+                if err is None:
                     last_link = link
                     uploaded_results.append((q_lbl, link, None))
-                except Exception as e:
-                    LOGGER.error(f"Trim upload error for {q_lbl}: {e}")
-                    uploaded_results.append((q_lbl, None, str(e)))
-                finally:
-                    try:
-                        if clip_path and os.path.isfile(clip_path):
-                            os.remove(clip_path)
-                    except Exception:
-                        pass
+                else:
+                    uploaded_results.append((q_lbl, None, err))
         finally:
             if trim_staging_dir and os.path.isdir(trim_staging_dir):
                 shutil.rmtree(trim_staging_dir, ignore_errors=True)
@@ -573,6 +557,8 @@ def delete_downloads():
         if not directory or not os.path.isdir(directory):
             continue
         for fname in os.listdir(directory):
+            if fname == "thumb_cache":
+                continue
             path = os.path.join(directory, fname)
             try:
                 if os.path.isdir(path):

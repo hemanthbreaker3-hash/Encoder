@@ -1,3 +1,4 @@
+import asyncio
 import math
 import time
 
@@ -6,6 +7,7 @@ from .task_tracker import progress_buttons, render_live_progress_card, update_ta
 from .ui_style import bsc, sc
 
 _last_update_times = {}
+_edit_inflight = set()
 
 
 def _render_standalone_bar(ud_type: str, pct: float, processed: str, total: str, speed: str, elapsed: str, eta: str) -> str:
@@ -22,7 +24,24 @@ def _render_standalone_bar(ud_type: str, pct: float, processed: str, total: str,
     )
 
 
+async def _bg_edit_progress(msg_key, message, ud_type, stage, percentage, proc_str, tot_str, spd_str, elapsed_str, eta_str):
+    try:
+        text = render_live_progress_card()
+        if text:
+            await message.edit(text=text, reply_markup=progress_buttons())
+        else:
+            standalone = _render_standalone_bar(
+                ud_type or stage, percentage, proc_str, tot_str, spd_str, elapsed_str, eta_str
+            )
+            await message.edit(text=standalone)
+    except Exception:
+        pass
+    finally:
+        _edit_inflight.discard(msg_key)
+
+
 async def progress_for_pyrogram(current, total, ud_type, message, start):
+    """Non-blocking progress reporter: never stalls MTProto upload/download chunk loops."""
     now = time.time()
     diff = now - start
     msg_key = (message.chat.id, message.id)
@@ -38,7 +57,7 @@ async def progress_for_pyrogram(current, total, ud_type, message, start):
     tot_str = humanbytes(total)
     spd_str = humanbytes(speed) + "/s"
 
-    # Always keep live telemetry fresh for /mytask and Refresh button
+    # Keep live telemetry fresh in memory (zero network I/O)
     update_task(
         stage=stage,
         percent=percentage,
@@ -49,21 +68,17 @@ async def progress_for_pyrogram(current, total, ud_type, message, start):
         eta=eta_str,
     )
 
-    if current == total or (now - last_t) >= 2.5:
+    if current == total or ((now - last_t) >= 3.5 and msg_key not in _edit_inflight):
         _last_update_times[msg_key] = now
         if current == total:
             _last_update_times.pop(msg_key, None)
-        try:
-            text = render_live_progress_card()
-            if text:
-                await message.edit(text=text, reply_markup=progress_buttons())
-            else:
-                standalone = _render_standalone_bar(
-                    ud_type or stage, percentage, proc_str, tot_str, spd_str, elapsed_str, eta_str
+        if msg_key not in _edit_inflight:
+            _edit_inflight.add(msg_key)
+            asyncio.create_task(
+                _bg_edit_progress(
+                    msg_key, message, ud_type, stage, percentage, proc_str, tot_str, spd_str, elapsed_str, eta_str
                 )
-                await message.edit(text=standalone)
-        except Exception:
-            pass
+            )
 
 
 def humanbytes(size):

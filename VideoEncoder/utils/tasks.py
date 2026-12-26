@@ -254,15 +254,21 @@ async def url_task(message, msg):
 
 async def batch_task(message, msg):
     parsed = parse_command_flags(message.text or message.caption)
-    if message.reply_to_message:
+    if _resolve_task_url(message, parsed):
+        filepath = await handle_download_url(message, msg, True, parsed=parsed)
+    elif message.reply_to_message:
         filepath = await handle_tg_down(message, msg, mode="reply")
     else:
         filepath = await handle_download_url(message, msg, True, parsed=parsed)
     if not filepath:
-        await msg.edit(f"❌ {bsc('NO ARCHIVE OR FOLDER FOUND FOR BATCH ENCODE!')}")
+        await msg.edit(f"❌ {bsc('NO ARCHIVE OR FOLDER FOUND FOR BATCH TASK!')}")
         return
     if os.path.isfile(filepath):
-        path = await get_zip_folder(filepath)
+        try:
+            path = await get_zip_folder(filepath)
+        except IndexError:
+            await msg.edit(f"❌ {bsc('UNSUPPORTED ARCHIVE FORMAT FOR /BATCH!')}")
+            return
         await handle_extract(filepath)
         if not os.path.isdir(path):
             await msg.edit(f"❌ {bsc('ARCHIVE EXTRACTION FAILED!')}")
@@ -280,15 +286,22 @@ async def batch_task(message, msg):
         batch_wr_regions = ["tr:m"]
     eff_mode = effective_task_mode(parsed)
     task_opts = build_task_opts(parsed, wr_regions_override=batch_wr_regions)
+    batch_lbl = "BATCH PROCESS" if eff_mode == "copy" else ("BATCH COMPRESS" if eff_mode == "compress" else "BATCH ENCODE")
+    item_lbl = "PROCESSING" if eff_mode == "copy" else ("COMPRESSING" if eff_mode == "compress" else "ENCODING")
+    batch_tag = "#PROCESSEDFILES" if eff_mode == "copy" else "#ENCODEDFILES"
 
-    await msg.edit(f"📦 {bsc(f'{BOT_NAME} • BATCH ENCODE STARTED!')}")
+    await msg.edit(f"📦 {bsc(f'{BOT_NAME} • {batch_lbl} STARTED!')}")
     sentfiles = []
     for dirpath, _subdir, files_ in sorted(os.walk(path)):
+        if "__MACOSX" in dirpath.split(os.sep):
+            continue
         for i in sorted(files_):
-            msg_ = await message.reply(f"🎬 {bsc('ENCODING')}: <code>{html.escape(i)}</code>")
+            if i.startswith("."):
+                continue
+            msg_ = await message.reply(f"🎬 {bsc(item_lbl)}: <code>{html.escape(i)}</code>")
             fpath = os.path.join(dirpath, i)
             try:
-                await msg.edit(f"📦 {bsc(f'{BOT_NAME} • BATCH ENCODING')}\n▸ {sc('Current')}: <code>{html.escape(i)}</code>")
+                await msg.edit(f"📦 {bsc(f'{BOT_NAME} • {batch_lbl}')}\n▸ {sc('Current')}: <code>{html.escape(i)}</code>")
             except Exception:
                 pass
             try:
@@ -307,7 +320,7 @@ async def batch_task(message, msg):
             else:
                 sentfiles.append((i, url))
 
-    text = f"✨ {bsc(f'{BOT_NAME} • #ENCODEDFILES')}\n\n"
+    text = f"✨ {bsc(f'{BOT_NAME} • {batch_tag}')}\n\n"
     quote = True
     first_index = None
     all_amount = 1
@@ -329,13 +342,13 @@ async def batch_task(message, msg):
         text = futtext
 
     if not sentfiles:
-        text = f"ℹ️ {bsc('NO FILES WERE ENCODED IN THIS BATCH.')}"
+        text = f"ℹ️ {bsc('NO FILES WERE PROCESSED IN THIS BATCH.')}"
     thing = await message.reply_text(text, quote=quote, disable_web_page_preview=True)
     if first_index is None:
         first_index = thing
     summary_link = first_index.link or "See message below"
     await msg.edit(
-        f"✅ {bsc(f'{BOT_NAME} • BATCH ENCODE COMPLETE!')}\n▸ {sc('Summary')}: {summary_link}",
+        f"✅ {bsc(f'{BOT_NAME} • {batch_lbl} COMPLETE!')}\n▸ {sc('Summary')}: {summary_link}",
         disable_web_page_preview=True,
     )
 
