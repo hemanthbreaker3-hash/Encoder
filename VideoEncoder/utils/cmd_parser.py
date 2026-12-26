@@ -1,5 +1,5 @@
 import re
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 # Map normalized quality tokens to vertical resolution strings (or "OG" for source)
 QUALITY_MAP = {
@@ -36,9 +36,78 @@ QUALITY_MAP = {
 
 KNOWN_VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".webm", ".mov", ".ts", ".m4v", ".flv", ".3gp"}
 
-# Lookahead stop pattern for unquoted -n values (stops before any known flag, URL, or '|')
+PRESET_ALIASES = {
+    "uf": "ultrafast",
+    "ultrafast": "ultrafast",
+    "sf": "superfast",
+    "superfast": "superfast",
+    "vf": "veryfast",
+    "veryfast": "veryfast",
+    "f": "fast",
+    "ft": "fast",
+    "fast": "fast",
+    "m": "medium",
+    "md": "medium",
+    "medium": "medium",
+    "s": "slow",
+    "sl": "slow",
+    "slow": "slow",
+    "slower": "slower",
+    "veryslow": "veryslow",
+}
+
+# Watermark Removal (-wr) corner/position preset aliases
+WR_PRESET_ALIASES = {
+    "tl": "tl",
+    "topleft": "tl",
+    "top-left": "tl",
+    "top_left": "tl",
+    "tr": "tr",
+    "topright": "tr",
+    "top-right": "tr",
+    "top_right": "tr",
+    "bl": "bl",
+    "bottomleft": "bl",
+    "bottom-left": "bl",
+    "bottom_left": "bl",
+    "br": "br",
+    "bottomright": "br",
+    "bottom-right": "br",
+    "bottom_right": "br",
+    "tc": "tc",
+    "top": "tc",
+    "topcenter": "tc",
+    "top-center": "tc",
+    "top_center": "tc",
+    "bc": "bc",
+    "bottom": "bc",
+    "bottomcenter": "bc",
+    "bottom-center": "bc",
+    "bottom_center": "bc",
+}
+
+WR_SIZE_RATIOS = {
+    "s": (0.12, 0.08),
+    "small": (0.12, 0.08),
+    "m": (0.18, 0.11),
+    "medium": (0.18, 0.11),
+    "l": (0.25, 0.15),
+    "large": (0.25, 0.15),
+}
+
+# All recognized flag names for lookahead boundary detection (used by unquoted -n parsing)
+_ALL_FLAGS_PATTERN = (
+    r"en|encode|cm|compress|n|name|"
+    r"h\.?264|h\.?265|x264|x265|avc|hevc|"
+    r"wr|delogo|remwm|removewatermark|"
+    r"af|audio|"
+    r"trim|cut|"
+    r"crf|preset|ext|"
+    r"nowm|nometa|nosub|mute|an|doc|vid|video"
+)
+
 _NEXT_FLAG_STOP = (
-    r"(?=\s+(?:-{1,2}(?:en|encode|cm|compress|n|name|h\.?264|h\.?265|x264|x265|avc|hevc)(?=\s|$|\|)|https?://)|\s*\||$)"
+    rf"(?=\s+(?:-{{1,2}}(?:{_ALL_FLAGS_PATTERN})(?=\s|=|$|\|)|https?://)|\s*\||$)"
 )
 
 
@@ -89,11 +158,176 @@ def _ends_with_video_ext(text: str) -> bool:
     return any(low.endswith(ext) for ext in KNOWN_VIDEO_EXTS)
 
 
+def parse_timestamp_token(raw: str) -> Optional[float]:
+    """Parse HH:MM:SS(.ms), MM:SS(.ms), or seconds (e.g. '90', '90s', '01:30') into float seconds."""
+    s = (raw or "").strip().lower()
+    if not s:
+        return None
+    if s.endswith("s") and re.fullmatch(r"\d+(?:\.\d+)?s", s):
+        s = s[:-1]
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return None
+        if any(n < 0 for n in nums):
+            return None
+        if len(nums) == 2:
+            return nums[0] * 60.0 + nums[1]
+        return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        val = float(s)
+        return val if val >= 0 else None
+    return None
+
+
+def _parse_single_wr_item(item: str) -> Optional[str]:
+    """
+    Validate a single watermark-removal region token:
+      - Preset: 'tl', 'tr', 'bl', 'br', 'tc', 'bc' (optionally ':s', ':m', ':l')
+      - Pixel box: 'x:y:w:h' (4 non-negative integers with w>0, h>0)
+    Returns normalized string or None if invalid.
+    """
+    tok = (item or "").strip().lower()
+    if not tok:
+        return None
+
+    # Exact pixel coordinates: x:y:w:h
+    m_box = re.fullmatch(r"(\d+):(\d+):(\d+):(\d+)", tok)
+    if m_box:
+        x, y, w, h = (int(g) for g in m_box.groups())
+        if w > 0 and h > 0:
+            return f"{x}:{y}:{w}:{h}"
+        return None
+
+    # Preset with optional size suffix (e.g. 'tr:l', 'bl:s')
+    if ":" in tok:
+        pos_part, sz_part = tok.split(":", 1)
+        norm_pos = WR_PRESET_ALIASES.get(pos_part)
+        if norm_pos and sz_part in WR_SIZE_RATIOS:
+            norm_sz = sz_part[0]  # s / m / l
+            return f"{norm_pos}:{norm_sz}"
+        return None
+
+    norm_pos = WR_PRESET_ALIASES.get(tok)
+    if norm_pos:
+        return f"{norm_pos}:m"
+    return None
+
+
+def parse_wr_spec(raw: str) -> List[str]:
+    """
+    Parse a -wr region argument string into normalized region tokens.
+    Supports:
+      - 'tr' -> ['tr:m']
+      - 'tr:l,bl:s' or 'tl+br' -> ['tr:l', 'bl:s'] / ['tl:m', 'br:m']
+      - '20:15:200:60' -> ['20:15:200:60']
+      - '20,15,200,60' -> ['20:15:200:60']
+      - '20:15:200:60;1050:640:200:60' -> ['20:15:200:60', '1050:640:200:60']
+    """
+    s = (raw or "").strip().lower()
+    if not s or s.startswith("-") or s.startswith(("http://", "https://")):
+        return []
+
+    # Check if the whole string is a single comma-separated 4-int box: 'x,y,w,h'
+    m_csv_box = re.fullmatch(r"(\d+),(\d+),(\d+),(\d+)", s)
+    if m_csv_box:
+        x, y, w, h = (int(g) for g in m_csv_box.groups())
+        if w > 0 and h > 0:
+            return [f"{x}:{y}:{w}:{h}"]
+        return []
+
+    parts = [p.strip() for p in re.split(r"[;,+]+", s) if p.strip()]
+    if not parts:
+        return []
+    out: List[str] = []
+    for p in parts:
+        norm = _parse_single_wr_item(p)
+        if not norm:
+            return []  # Reject non-WR tokens so '-wr 720p' doesn't swallow '720p'
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def resolve_wr_boxes(wr_regions: List[str], width: int, height: int) -> List[Tuple[int, int, int, int]]:
+    """
+    Convert normalized WR region tokens (presets or 'x:y:w:h') into strictly clamped
+    FFmpeg delogo pixel boxes (x, y, w, h) guaranteed inside [1..width-2, 1..height-2].
+    """
+    iw = max(16, int(width or 1280))
+    ih = max(16, int(height or 720))
+    margin_x = max(4, int(round(iw * 0.015)))
+    margin_y = max(4, int(round(ih * 0.015)))
+
+    boxes: List[Tuple[int, int, int, int]] = []
+    for item in (wr_regions or []):
+        tok = str(item).strip().lower()
+        x = y = w = h = 0
+
+        m_box = re.fullmatch(r"(\d+):(\d+):(\d+):(\d+)", tok)
+        if m_box:
+            x, y, w, h = (int(g) for g in m_box.groups())
+        else:
+            pos = tok
+            sz = "m"
+            if ":" in tok:
+                pos, sz = tok.split(":", 1)
+            pos = WR_PRESET_ALIASES.get(pos, "")
+            if not pos:
+                continue
+            wr_r, hr_r = WR_SIZE_RATIOS.get(sz, WR_SIZE_RATIOS["m"])
+            w = max(16, int(round(iw * wr_r)))
+            h = max(16, int(round(ih * hr_r)))
+            if pos == "tl":
+                x, y = margin_x, margin_y
+            elif pos == "tr":
+                x, y = iw - w - margin_x, margin_y
+            elif pos == "bl":
+                x, y = margin_x, ih - h - margin_y
+            elif pos == "br":
+                x, y = iw - w - margin_x, ih - h - margin_y
+            elif pos == "tc":
+                x, y = (iw - w) // 2, margin_y
+            elif pos == "bc":
+                x, y = (iw - w) // 2, ih - h - margin_y
+            else:
+                continue
+
+        # Strict FFmpeg delogo bounds: x>=1, y>=1, x+w <= iw-1, y+h <= ih-1
+        x = max(1, min(iw - 6, int(x)))
+        y = max(1, min(ih - 6, int(y)))
+        w = max(4, min(iw - x - 1, int(w)))
+        h = max(4, min(ih - y - 1, int(h)))
+        box = (x, y, w, h)
+        if box not in boxes:
+            boxes.append(box)
+    return boxes
+
+
+def _fmt_trim_ts(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    h, rem = divmod(s, 3600)
+    m, ss = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{ss:02d}"
+
+
 def parse_command_flags(text: Optional[str]) -> dict:
     """
-    Parse command text for -en (encode), -cm (compress), -h.264 / -h.265 (codec override),
-    -n (custom output name with extension), multi-quality comma lists, URLs, and legacy '| custom_name'
-    in ANY order.
+    Universal multi-flag command parser supporting ANY order and both '-flag val' / '-flag=val':
+      - -en / --encode [480p,720p,...]
+      - -cm / --compress [480p,720p,...]
+      - -h.264 / -h.265 / -x264 / -x265 / -avc / -hevc
+      - -wr / --delogo / --remwm [tl|tr|bl|br|tc|bc|x:y:w:h|...] (bare -wr => interactive!)
+      - -af / --audio (triggers interactive Audio Track Manager in any command)
+      - -trim / -cut START [END] (or START-END)
+      - -crf <0-51>, -preset <uf|sf|vf|f|m|s|...>, -ext <mkv|mp4|avi>
+      - -nowm, -nometa, -nosub, -mute / -an, -doc, -vid
+      - -n / --name <Custom Name.mkv> (quoted or unquoted) & legacy '| Custom Name.mkv'
+      - Direct URL (http:// / https://)
     """
     raw = (text or "").strip()
     if not raw:
@@ -105,6 +339,18 @@ def parse_command_flags(text: Optional[str]) -> dict:
             "has_flag": False,
             "url": None,
             "custom_name": None,
+            "af": False,
+            "wr": False,
+            "wr_regions": [],
+            "trim": None,
+            "crf": None,
+            "preset": None,
+            "ext": None,
+            "no_wm": False,
+            "no_meta": False,
+            "no_sub": False,
+            "mute": False,
+            "upload_as": None,
         }
 
     parts = raw.split(None, 1)
@@ -116,10 +362,22 @@ def parse_command_flags(text: Optional[str]) -> dict:
     qualities: List[str] = []
     codec: Optional[str] = None
     custom_name: Optional[str] = None
+    af_flag = cmd == "/af"
+    wr_flag = cmd in ("/wr", "/delogo", "/remwm")
+    wr_regions: List[str] = []
+    trim_range: Optional[Tuple[float, Optional[float]]] = None
+    crf_override: Optional[int] = None
+    preset_override: Optional[str] = None
+    ext_override: Optional[str] = None
+    no_wm = False
+    no_meta = False
+    no_sub = False
+    mute = False
+    upload_as: Optional[str] = None
 
-    # 1. Extract -n / --name first (supports quoted or multi-word names until next flag, URL, or '|')
+    # 1. Extract -n / --name first (quoted or unquoted up to next known flag, URL, or '|')
     quoted_name_re = re.compile(
-        r"""(?:^|\s)(?:-n|--name)\s+(?:"([^"]+)"|'([^']+)')""",
+        r"""(?:^|\s)(?:-n|--name)(?:\s+|=)(?:"([^"]+)"|'([^']+)')""",
         re.IGNORECASE,
     )
 
@@ -133,7 +391,7 @@ def parse_command_flags(text: Optional[str]) -> dict:
     cleaned = quoted_name_re.sub(_consume_quoted_name, arg_str)
 
     unquoted_name_re = re.compile(
-        r"(?:^|\s)(?:-n|--name)\s+(.+?)" + _NEXT_FLAG_STOP,
+        r"(?:^|\s)(?:-n|--name)(?:\s+|=)(.+?)" + _NEXT_FLAG_STOP,
         re.IGNORECASE,
     )
 
@@ -142,7 +400,6 @@ def parse_command_flags(text: Optional[str]) -> dict:
         val = (match.group(1) or "").strip()
         leftover = []
         if val:
-            # If user wrote `-n My Movie.mkv 480p,720p`, peel trailing quality tokens after the extension
             toks = val.split()
             while len(toks) > 1 and _is_quality_arg(toks[-1]):
                 prefix = " ".join(toks[:-1])
@@ -157,67 +414,186 @@ def parse_command_flags(text: Optional[str]) -> dict:
 
     cleaned = unquoted_name_re.sub(_consume_unquoted_name, cleaned).strip()
 
-    # 2. Extract -h.264 / -h.265 / -x264 / -x265 / -avc / -hevc codec flags
-    codec_pattern = re.compile(
-        r"(?:^|\s)(-{1,2}(?:h\.?264|h\.?265|x264|x265|avc|hevc))(?=\s|$|\|)",
-        re.IGNORECASE,
-    )
-
-    def _consume_codec(match):
-        nonlocal codec, has_flag
-        tok = match.group(1).lower().lstrip("-").replace(".", "")
-        has_flag = True
-        if tok in ("h265", "x265", "hevc"):
-            codec = "h265"
-        else:
-            codec = "h264"
-        return " "
-
-    cleaned = codec_pattern.sub(_consume_codec, cleaned).strip()
-
-    # 3. Extract -en / -cm flags with optional comma-separated qualities
-    flag_pattern = re.compile(
-        r"(?:^|\s)(-{1,2}(?:en|encode|cm|compress))(?:\s+([^\s|]+(?:\s*,\s*[^\s|]+)*))?(?=\s|$|\|)",
-        re.IGNORECASE,
-    )
-
-    def _consume_flag(match):
-        nonlocal mode, has_flag, qualities
-        flag = match.group(1).lower().lstrip("-")
-        val = (match.group(2) or "").strip()
-        has_flag = True
-        if flag in ("cm", "compress"):
-            mode = "compress"
-        else:
-            mode = "encode"
-        if val and _is_quality_arg(val.replace(" ", "")):
-            for q in _parse_quality_list(val.replace(" ", "")):
-                if q not in qualities:
-                    qualities.append(q)
-            return " "
-        return f" {val} " if val else " "
-
-    cleaned = flag_pattern.sub(_consume_flag, cleaned).strip()
-
-    # 4. Support legacy '| custom_filename' if -n was not explicitly given
+    # 2. Extract legacy '| custom_filename' if present (keep left side for flag parsing)
     if "|" in cleaned:
         left, right = cleaned.split("|", 1)
         cleaned = left.strip()
         if not custom_name and right.strip():
             custom_name = sanitize_filename(right.strip())
 
-    # 5. Extract URL and bare quality tokens
-    url = None
-    remaining_tokens = []
-    for tok in cleaned.split():
-        if not url and tok.startswith(("http://", "https://")):
-            url = tok
-        elif _is_quality_arg(tok):
+    # 3. Tokenize remaining args cleanly (supports '-flag=val' and '-flag val' in ANY order)
+    raw_tokens = cleaned.split()
+    tokens: List[str] = []
+    for tok in raw_tokens:
+        if tok.startswith("-") and "=" in tok and not tok.startswith(("http://", "https://")):
+            k, v = tok.split("=", 1)
+            tokens.append(k)
+            if v:
+                tokens.append(v)
+        else:
+            tokens.append(tok)
+
+    url: Optional[str] = None
+    remaining_tokens: List[str] = []
+    i = 0
+    n_toks = len(tokens)
+
+    while i < n_toks:
+        tok = tokens[i]
+        low = tok.lower()
+
+        # URLs
+        if tok.startswith(("http://", "https://")):
+            if not url:
+                url = tok
+            i += 1
+            continue
+
+        # Flags starting with - or --
+        if tok.startswith("-") and len(tok) > 1:
+            key = low.lstrip("-")
+            key_nodot = key.replace(".", "")
+
+            # Codec override
+            if key_nodot in ("h264", "x264", "avc"):
+                codec = "h264"
+                has_flag = True
+                i += 1
+                continue
+            if key_nodot in ("h265", "x265", "hevc"):
+                codec = "h265"
+                has_flag = True
+                i += 1
+                continue
+
+            # Encode / Compress flags (consume optional following quality tokens)
+            if key in ("en", "encode", "cm", "compress"):
+                mode = "compress" if key in ("cm", "compress") else "encode"
+                has_flag = True
+                i += 1
+                while i < n_toks and _is_quality_arg(tokens[i]):
+                    for q in _parse_quality_list(tokens[i]):
+                        if q not in qualities:
+                            qualities.append(q)
+                    i += 1
+                continue
+
+            # Watermark Removal (-wr / --delogo / --remwm)
+            if key in ("wr", "delogo", "remwm", "removewatermark"):
+                wr_flag = True
+                i += 1
+                while i < n_toks:
+                    parsed_wr = parse_wr_spec(tokens[i])
+                    if parsed_wr:
+                        for r in parsed_wr:
+                            if r not in wr_regions:
+                                wr_regions.append(r)
+                        i += 1
+                    else:
+                        break
+                continue
+
+            # Audio Track Manager flag (-af)
+            if key in ("af", "audio"):
+                af_flag = True
+                i += 1
+                continue
+
+            # Trim flag (-trim / -cut START [END] or START-END)
+            if key in ("trim", "cut"):
+                i += 1
+                if i < n_toks:
+                    nxt = tokens[i]
+                    if "-" in nxt and not nxt.startswith("-"):
+                        p_a, p_b = nxt.split("-", 1)
+                        t_a = parse_timestamp_token(p_a)
+                        t_b = parse_timestamp_token(p_b)
+                        if t_a is not None and t_b is not None and t_b > t_a:
+                            trim_range = (t_a, t_b)
+                            i += 1
+                            continue
+                    t1 = parse_timestamp_token(nxt)
+                    if t1 is not None:
+                        i += 1
+                        t2 = None
+                        if i < n_toks:
+                            cand_t2 = parse_timestamp_token(tokens[i])
+                            if cand_t2 is not None and cand_t2 > t1:
+                                t2 = cand_t2
+                                i += 1
+                        trim_range = (t1, t2)
+                continue
+
+            # CRF override (-crf 24)
+            if key == "crf":
+                i += 1
+                if i < n_toks and tokens[i].isdigit():
+                    crf_override = max(0, min(51, int(tokens[i])))
+                    i += 1
+                continue
+
+            # Preset override (-preset fast / -preset sf)
+            if key == "preset":
+                i += 1
+                if i < n_toks and tokens[i].lower() in PRESET_ALIASES:
+                    preset_override = PRESET_ALIASES[tokens[i].lower()]
+                    i += 1
+                continue
+
+            # Container override (-ext mp4 / -ext mkv)
+            if key == "ext":
+                i += 1
+                if i < n_toks and tokens[i].lower().lstrip(".") in ("mkv", "mp4", "avi"):
+                    ext_override = tokens[i].lower().lstrip(".").upper()
+                    i += 1
+                continue
+
+            # Boolean modifiers
+            if key == "nowm":
+                no_wm = True
+                i += 1
+                continue
+            if key == "nometa":
+                no_meta = True
+                i += 1
+                continue
+            if key == "nosub":
+                no_sub = True
+                i += 1
+                continue
+            if key in ("mute", "an"):
+                mute = True
+                i += 1
+                continue
+            if key == "doc":
+                upload_as = "doc"
+                i += 1
+                continue
+            if key in ("vid", "video"):
+                upload_as = "video"
+                i += 1
+                continue
+
+        # Bare region tokens immediately valid when command is /wr (e.g., '/wr tr', '/wr 10:10:200:60')
+        if cmd in ("/wr", "/delogo", "/remwm") and not wr_regions:
+            bare_wr = parse_wr_spec(tok)
+            if bare_wr:
+                for r in bare_wr:
+                    if r not in wr_regions:
+                        wr_regions.append(r)
+                i += 1
+                continue
+
+        # Bare quality tokens (e.g., '/en 480p,720p')
+        if _is_quality_arg(tok):
             for q in _parse_quality_list(tok):
                 if q not in qualities:
                     qualities.append(q)
-        else:
-            remaining_tokens.append(tok)
+            i += 1
+            continue
+
+        remaining_tokens.append(tok)
+        i += 1
 
     if not custom_name and url and remaining_tokens:
         custom_name = sanitize_filename(" ".join(remaining_tokens)) or None
@@ -230,6 +606,48 @@ def parse_command_flags(text: Optional[str]) -> dict:
         "has_flag": has_flag,
         "url": url,
         "custom_name": custom_name or None,
+        "af": af_flag,
+        "wr": wr_flag,
+        "wr_regions": wr_regions,
+        "trim": trim_range,
+        "crf": crf_override,
+        "preset": preset_override,
+        "ext": ext_override,
+        "no_wm": no_wm,
+        "no_meta": no_meta,
+        "no_sub": no_sub,
+        "mute": mute,
+        "upload_as": upload_as,
+    }
+
+
+def effective_task_mode(parsed: dict) -> str:
+    """
+    Lossless copy by default unless -en/-cm/-h.264/-h.265 (/en, /cm) OR -wr (delogo) is active.
+    When -wr is used alone without -en/-cm, runs a single clean encode pass at source resolution.
+    """
+    if parsed.get("has_flag"):
+        return parsed.get("mode", "encode")
+    if parsed.get("wr"):
+        return "encode"
+    return "copy"
+
+
+def build_task_opts(parsed: dict, wr_regions_override: Optional[List[str]] = None) -> dict:
+    """Pack per-task pipeline flags into a clean dict for handle_encode() / encode()."""
+    regions = wr_regions_override if wr_regions_override is not None else list(parsed.get("wr_regions") or [])
+    return {
+        "wr_regions": regions,
+        "trim": parsed.get("trim"),
+        "crf": parsed.get("crf"),
+        "preset": parsed.get("preset"),
+        "ext": parsed.get("ext"),
+        "no_wm": bool(parsed.get("no_wm")),
+        "no_meta": bool(parsed.get("no_meta")),
+        "no_sub": bool(parsed.get("no_sub")),
+        "mute": bool(parsed.get("mute")),
+        "upload_as": parsed.get("upload_as"),
+        "wr_only_source": bool(parsed.get("wr") and not parsed.get("has_flag")),
     }
 
 
@@ -242,3 +660,32 @@ def format_quality_label(res: Optional[str], mode: str = "encode", codec: Option
     if codec == "h264":
         return f"{q_str} • H.264 • {mode_str}"
     return f"{q_str} • {mode_str}"
+
+
+def format_pipeline_summary(parsed: dict, wr_regions: Optional[List[str]] = None) -> str:
+    """Compact summary of active pipeline flags for status cards."""
+    badges = []
+    regions = wr_regions if wr_regions is not None else (parsed.get("wr_regions") or [])
+    if parsed.get("wr") or regions:
+        if regions:
+            badges.append(f"WR({','.join(r.upper() for r in regions[:2])})")
+        else:
+            badges.append("WR(Interactive)")
+    if parsed.get("af"):
+        badges.append("AF")
+    if parsed.get("trim"):
+        t1, t2 = parsed["trim"]
+        badges.append(f"Trim({_fmt_trim_ts(t1)}-{_fmt_trim_ts(t2) if t2 is not None else 'End'})")
+    if parsed.get("crf") is not None:
+        badges.append(f"CRF {parsed['crf']}")
+    if parsed.get("preset"):
+        badges.append(parsed["preset"])
+    if parsed.get("no_wm"):
+        badges.append("NoWM")
+    if parsed.get("no_sub"):
+        badges.append("NoSub")
+    if parsed.get("mute"):
+        badges.append("Mute")
+    if parsed.get("upload_as"):
+        badges.append("Doc" if parsed["upload_as"] == "doc" else "Video")
+    return " • ".join(badges)

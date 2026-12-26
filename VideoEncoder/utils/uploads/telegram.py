@@ -274,7 +274,7 @@ async def _build_upload_caption(user_id: int, new_file: str, filename: str, dura
     return _safe_html_truncate(caption, 1024), enums.ParseMode.HTML
 
 
-async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_video: bool = False):
+async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_video: bool = False, force_doc: bool = False):
     file_size_check = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
     if _allow_split and file_size_check >= TWO_GB_LIMIT_BYTES:
         # If a User Session is saved but no Log/Dump channel is configured, report the channel error clearly
@@ -320,7 +320,7 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_
                         )
                     except Exception:
                         pass
-                    last_link = await upload_to_tg(part_path, message, msg, _allow_split=False, force_video=force_video)
+                    last_link = await upload_to_tg(part_path, message, msg, _allow_split=False, force_video=force_video, force_doc=force_doc)
                     if os.path.isfile(part_path):
                         try:
                             os.remove(part_path)
@@ -354,7 +354,7 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_
     width, height = get_width_height(new_file)
     caption, parse_mode = await _build_upload_caption(user_id, new_file, filename, duration, width, height)
 
-    as_doc = False if force_video else (await db.get_upload_as_doc(user_id) is True)
+    as_doc = True if force_doc else (False if force_video else (await db.get_upload_as_doc(user_id) is True))
     file_size = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
 
     # Max Full-Speed cbgram + User Session routing whenever User Session + Log/Dump Channel is active

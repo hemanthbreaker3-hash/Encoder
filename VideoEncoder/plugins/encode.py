@@ -67,7 +67,8 @@ async def encode_video(client, message):
             f"│ {sc('Reply to a video/document or pass a URL with')} <code>/dl</code>.\n"
             f"│ ▸ {sc('Encode')}: <code>/dl -en 480p,720p -h.265</code>\n"
             f"│ ▸ {sc('Compress')}: <code>/dl -cm 480p,720p -h.264</code>\n"
-            f"│ ▸ {sc('Rename')}: <code>/dl -en 720p -h.265 -n My Movie.mkv</code>\n"
+            f"│ ▸ {sc('Remove Watermark')}: <code>/dl -wr tr</code> {sc('or')} <code>/dl -wr 20:15:200:60</code>\n"
+            f"│ ▸ {sc('Multi-Flag')}: <code>/dl -af -wr tr -trim 00:01:00 00:05:00 -en 720p -h.265 -n Clean.mkv</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
@@ -186,3 +187,29 @@ async def batch_encode(client, message):
         return
 
     await _enqueue_or_run(message, "batch")
+
+
+@app.on_message(filters.command(["wr", "delogo", "remwm"]))
+async def watermark_remover_cmd(client, message):
+    c = await check_chat(message, chat="Both")
+    if not c:
+        return
+    await AddUserToDatabase(client, message)
+
+    parsed = parse_command_flags(message.text or message.caption)
+    if _has_any_url(message, parsed):
+        await _enqueue_or_run(message, "url")
+        return
+
+    if not _has_tg_media(message):
+        await message.reply(
+            f"╭── {bsc('🧽 WATERMARK REMOVER (-WR) USAGE')}\n"
+            f"│ ▸ {sc('Interactive visual box')}: <code>/wr</code> ({sc('reply to video')})\n"
+            f"│ ▸ {sc('Corner presets')}: <code>/wr tr</code>, <code>/wr tl,br</code>, <code>/wr tr:l</code>\n"
+            f"│ ▸ {sc('Exact coordinates')}: <code>/wr 20:15:200:60</code>\n"
+            f"│ ▸ {sc('Combine flags')}: <code>/wr tr -af -en 720p -h.265 -n Clean.mkv</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        return
+
+    await _enqueue_or_run(message, "tg")

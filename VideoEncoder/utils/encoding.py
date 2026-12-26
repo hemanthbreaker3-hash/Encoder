@@ -12,7 +12,7 @@ from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import InlineKeyboardMarkup
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, download_dir, encode_dir
-from .cmd_parser import KNOWN_VIDEO_EXTS, sanitize_filename
+from .cmd_parser import KNOWN_VIDEO_EXTS, resolve_wr_boxes, sanitize_filename
 from .database.access_db import db
 from .display_progress import TimeFormatter, humanbytes
 from .task_tracker import progress_buttons, render_live_progress_card, update_task
@@ -211,6 +211,7 @@ async def encode(
     custom_name=None,
     multi_quality=False,
     codec_override=None,
+    task_opts=None,
 ):
     global LAST_ENCODE_ERROR
     LAST_ENCODE_ERROR = ""
@@ -219,14 +220,39 @@ async def encode(
     os.makedirs(encode_dir, exist_ok=True)
 
     user_id = message.from_user.id if message.from_user else message.chat.id
+    opts = task_opts or {}
+    wr_regions = list(opts.get("wr_regions") or [])
+    wr_only_source = bool(opts.get("wr_only_source") and wr_regions)
+    trim_range = opts.get("trim")  # (start_sec, end_sec | None)
+    crf_ov = opts.get("crf")
+    preset_ov = opts.get("preset")
+    ext_ov = opts.get("ext")
+    no_wm_flag = bool(opts.get("no_wm"))
+    no_meta_flag = bool(opts.get("no_meta"))
+    no_sub_flag = bool(opts.get("no_sub"))
+    mute_flag = bool(opts.get("mute"))
+
     is_compress = (mode == "compress")
-    is_copy = (mode == "copy")
-    ex = (await db.get_cm_extensions(user_id)) if is_compress else (await db.get_extensions(user_id))
+    # If -wr delogo regions are active, video filtering requires an encode pass (cannot -c:v copy)
+    is_copy = (mode == "copy") and not wr_regions
+    ex = ext_ov if ext_ov else ((await db.get_cm_extensions(user_id)) if is_compress else (await db.get_extensions(user_id)))
+
+    # Pre-compute trim input/duration args (works identically in copy and encode modes)
+    trim_in_args = []
+    trim_dur_args = []
+    if trim_range:
+        t_start, t_end = trim_range
+        if t_start and t_start > 0:
+            trim_in_args = ["-ss", f"{float(t_start):.3f}"]
+        if t_end is not None and t_end > (t_start or 0):
+            trim_dur_args = ["-t", f"{max(0.5, float(t_end) - float(t_start or 0)):.3f}", "-avoid_negative_ts", "make_zero"]
+        elif trim_in_args:
+            trim_dur_args = ["-avoid_negative_ts", "make_zero"]
     path, _extension = os.path.splitext(filepath)
     name = os.path.basename(path)
 
     r_effective = (
-        "OG" if is_copy else (
+        "OG" if (is_copy or wr_only_source) else (
             res_override if res_override else (
                 await db.get_cm_resolution(user_id) if is_compress else await db.get_resolution(user_id)
             )
@@ -272,17 +298,25 @@ async def encode(
     else:
         LOGGER.info(f"{'Compressing' if is_compress else 'Encoding'} ({r_effective}): {filepath} -> {output_filepath}")
 
-    # 100% Lossless Stream-Copy Mode (when NO -en / -cm / -h.264 / -h.265 flag was used)
+    # 100% Lossless Stream-Copy Mode (when NO -en / -cm / -h.264 / -h.265 / -wr flag was used)
     if is_copy:
-        in_ext = os.path.splitext(filepath)[1].lower() or ".mkv"
+        in_ext = f".{ext_ov.lower()}" if ext_ov else (os.path.splitext(filepath)[1].lower() or ".mkv")
         if not clean_custom:
             output_filepath = os.path.join(encode_dir, name + in_ext)
             if os.path.abspath(output_filepath) == os.path.abspath(filepath):
                 output_filepath = os.path.join(encode_dir, f"{name}_remux{in_ext}")
         copy_args = ["-map", "0:v", "-map_chapters", "0", "-map_metadata", "0"]
-        _has_copy_audio = _apply_audio_map_args(copy_args, audio_map)
-        copy_args.extend(["-map", "0:s?", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown"])
-        if await db.get_metadata_w(user_id):
+        if mute_flag:
+            copy_args.append("-an")
+            _has_copy_audio = False
+        else:
+            _has_copy_audio = _apply_audio_map_args(copy_args, audio_map)
+        if no_sub_flag:
+            copy_args.append("-sn")
+        else:
+            copy_args.extend(["-map", "0:s?"])
+        copy_args.extend(["-c", "copy", *trim_dur_args, "-max_interleave_delta", "0", "-ignore_unknown"])
+        if (not no_meta_flag) and await db.get_metadata_w(user_id):
             meta_val = (
                 (await db.get_user_metadata(user_id))
                 or (await db.get_custom_metadata())
@@ -291,13 +325,13 @@ async def encode(
             copy_args.extend([
                 "-metadata", f"title={meta_val}",
                 "-metadata:s:v", f"title={meta_val}",
-                *([] if isinstance(audio_map, dict) else ["-metadata:s:a", f"title={meta_val}"]),
+                *([] if (isinstance(audio_map, dict) or not _has_copy_audio) else ["-metadata:s:a", f"title={meta_val}"]),
             ])
         if output_filepath.lower().endswith((".mp4", ".mov", ".m4v")):
             copy_args.extend(["-movflags", "+faststart"])
         command = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
-            "-progress", "pipe:1", "-y", "-i", filepath, *copy_args, output_filepath,
+            "-progress", "pipe:1", "-y", *trim_in_args, "-i", filepath, *copy_args, output_filepath,
         ]
         stderr_log_path = os.path.join(download_dir, "ffmpeg_err.log")
         with open(stderr_log_path, "wb") as err_fp:
@@ -361,7 +395,7 @@ async def encode(
         "s": "slow",
         "sl": "slow",
     }
-    chosen_preset = preset_map.get(p, "veryfast" if is_compress else "superfast")
+    chosen_preset = preset_ov if preset_ov else preset_map.get(p, "veryfast" if is_compress else "superfast")
 
     # CRF (Encode & Compress each use their own dedicated /settings CRF, clamped 0..51)
     if is_compress:
@@ -372,10 +406,12 @@ async def encode(
             crf = 22
             await db.set_crf(user_id, crf=22)
         eff_crf = int(crf)
+    if crf_ov is not None:
+        eff_crf = int(crf_ov)
     eff_crf = max(0, min(51, eff_crf))
 
     # Shared metadata / audio / subtitle lookups
-    meta_on = await db.get_metadata_w(user_id)
+    meta_on = (not no_meta_flag) and (await db.get_metadata_w(user_id))
     meta_val = None
     if meta_on:
         meta_val = (
@@ -383,10 +419,16 @@ async def encode(
             or (await db.get_custom_metadata())
             or f"{BOT_NAME} ({BOT_HANDLE})"
         )
-    s_copy = await db.get_subtitles(user_id)
-    h = False if is_compress else (await db.get_hardsub(user_id))
+    s_copy = False if no_sub_flag else (await db.get_subtitles(user_id))
+    h = False if (is_compress or no_sub_flag or wr_only_source) else (await db.get_hardsub(user_id))
     subs_i = get_codec(filepath, channel="s:0")
-    a = (await db.get_cm_audio(user_id)) if is_compress else (await db.get_audio(user_id))
+    a = "copy" if wr_only_source else ((await db.get_cm_audio(user_id)) if is_compress else (await db.get_audio(user_id)))
+
+    # Resolve -wr delogo pixel boxes against original source dimensions (before any scaling)
+    wr_boxes = []
+    if wr_regions:
+        src_w, src_h = get_width_height(filepath)
+        wr_boxes = resolve_wr_boxes(wr_regions, src_w, src_h)
     a_i = get_codec(filepath, channel="a:0")
     bit = (await db.get_cm_bitrate(user_id)) if is_compress else (await db.get_bitrate(user_id))
     sr = "source" if is_compress else (await db.get_samplerate(user_id))
@@ -439,8 +481,10 @@ async def encode(
                 if reframe_setting in ("4", "8", "16"):
                     args.extend(["-refs", reframe_setting])
 
-        # Video Filters (Resolution + Optional Watermarks/Hardsub + Clean Pixel Format)
+        # Video Filters (Delogo FIRST on original resolution + Scale + Optional Watermarks/Hardsub + PixFmt)
         vf = []
+        for (dx, dy, dw, dh) in wr_boxes:
+            vf.append(f"delogo=x={dx}:y={dy}:w={dw}:h={dh}")
         if r_num and r_num != "OG":
             if ap and r_num in _FIXED_ASPECT_SCALES and not safe_fallback:
                 vf.append(_FIXED_ASPECT_SCALES[r_num])
@@ -492,7 +536,9 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
             ])
 
         # Subtitles (safely handle text vs bitmap subs across MKV/MP4/AVI)
-        if subs_i and s_copy and not h:
+        if no_sub_flag:
+            args.append("-sn")
+        elif subs_i and s_copy and not h:
             sub_codec_name = subs_i[0].lower()
             if eff_container in ("MP4", "MOV", "M4V"):
                 if sub_codec_name in _TEXT_SUB_CODECS and not safe_fallback:
@@ -501,7 +547,10 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
                 args.extend(["-map", "0:s?", "-c:s", "copy"])
 
         # Audio Settings (Separate Encode Audio vs Compress Audio Settings)
-        if a_i:
+        if mute_flag:
+            args.append("-an")
+            _keep_enc_audio = False
+        elif a_i:
             _keep_enc_audio = _apply_audio_map_args(args, audio_map)
         else:
             _keep_enc_audio = False
@@ -554,8 +603,8 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
     tune_setting = False if is_compress else (await db.get_tune(user_id))
     cabac_setting = False if is_compress else (await db.get_cabac(user_id))
     reframe_setting = "pass" if is_compress else (await db.get_reframe(user_id))
-    wm_static_on = await db.get_watermark(user_id)
-    wm_motion_on = await db.get_motion_watermark(user_id)
+    wm_static_on = False if (no_wm_flag or wr_only_source) else (await db.get_watermark(user_id))
+    wm_motion_on = False if (no_wm_flag or wr_only_source) else (await db.get_motion_watermark(user_id))
     motion_op = (await db.get_motion_opacity(user_id)) if wm_motion_on else "50"
     motion_text_val = f"{BOT_NAME} ({BOT_HANDLE})"
     if wm_motion_on:
@@ -566,14 +615,14 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
         )
 
     q_display = "Source" if (not r_num or r_num == "OG") else f"{r_num}p"
-    mode_label = "COMPRESSING" if is_compress else "ENCODING"
+    mode_label = "REMOVING WATERMARK" if wr_only_source else ("COMPRESSING" if is_compress else "ENCODING")
     stderr_log_path = os.path.join(download_dir, f"ffmpeg_err_{msg.id}.log")
 
     async def _run_ffmpeg_pass(args_list, pass_mode_label):
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
-            "-progress", "pipe:1", "-y", "-i", filepath,
-            *args_list, output_filepath,
+            "-progress", "pipe:1", "-y", *trim_in_args, "-i", filepath,
+            *trim_dur_args, *args_list, output_filepath,
         ]
         with open(stderr_log_path, "wb") as err_fp:
             proc = await asyncio.create_subprocess_exec(

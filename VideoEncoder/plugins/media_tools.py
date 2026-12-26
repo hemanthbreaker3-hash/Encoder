@@ -20,7 +20,7 @@ from pyrogram.types import (
 )
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, encode_dir, memory_file
-from ..utils.cmd_parser import format_quality_label, parse_command_flags
+from ..utils.cmd_parser import build_task_opts, format_quality_label, parse_command_flags
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.display_progress import (
@@ -1538,6 +1538,7 @@ def _render_merge_panel(msess: dict) -> tuple[str, InlineKeyboardMarkup]:
     post_mode = msess.get("post_mode")  # None (lossless), "encode" (-en), or "compress" (-cm)
     qualities = msess.get("qualities") or [None]
     codec_ov = msess.get("codec")
+    merge_task_opts = msess.get("task_opts") or {}
 
     if post_mode in ("encode", "compress"):
         q_lbl = ", ".join(format_quality_label(q, post_mode, codec_ov) for q in qualities)
@@ -1680,10 +1681,15 @@ async def merge_command(client: Client, message: Message):
     init_urls = _extract_urls_from_text(arg_str)
 
     parsed = parse_command_flags(raw_text)
-    has_en_cm = bool(_EN_CM_FLAG_RE.search(arg_str))
-    post_mode = parsed["mode"] if has_en_cm else None
+    has_en_cm = bool(parsed.get("has_flag"))
+    has_wr = bool(parsed.get("wr"))
+    merge_wr_regions = list(parsed.get("wr_regions") or [])
+    if has_wr and not merge_wr_regions:
+        merge_wr_regions = ["tr:m"]
+    post_mode = parsed["mode"] if has_en_cm else ("encode" if has_wr else None)
     qualities = parsed["qualities"] if has_en_cm else [None]
     codec_ov = parsed["codec"] if has_en_cm else None
+    merge_task_opts = build_task_opts(parsed, wr_regions_override=merge_wr_regions)
 
     name_arg = parsed.get("custom_name") or ""
     if not name_arg and not init_urls and not has_en_cm and arg_str and not arg_str.startswith("-"):
@@ -1748,6 +1754,7 @@ async def merge_command(client: Client, message: Message):
         "post_mode": post_mode,
         "qualities": qualities,
         "codec": codec_ov,
+        "task_opts": merge_task_opts,
         "items": items,
         "expires": time.time() + _MTOOL_TTL,
         "panel_msg": None,
@@ -2592,11 +2599,13 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
                     custom_name=out_name,
                     multi_quality=multi_q,
                     codec_override=codec_ov,
+                    task_opts=merge_task_opts,
                 )
                 if not enc_out or not os.path.isfile(enc_out):
                     raise RuntimeError(get_last_encode_error() or f"Post-merge {post_mode} failed.")
                 extra_encoded_path = enc_out
-                await upload_to_tg(enc_out, origin_msg, status)
+                _m_up = merge_task_opts.get("upload_as")
+                await upload_to_tg(enc_out, origin_msg, status, force_video=(_m_up == "video"), force_doc=(_m_up == "doc"))
                 if os.path.isfile(enc_out):
                     try:
                         os.remove(enc_out)
@@ -2604,7 +2613,8 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
                         pass
                 extra_encoded_path = None
         else:
-            await upload_to_tg(final_path, origin_msg, status)
+            _m_up = merge_task_opts.get("upload_as")
+            await upload_to_tg(final_path, origin_msg, status, force_video=(_m_up == "video"), force_doc=(_m_up == "doc"))
         await _finish_upload_status(status, origin_msg, os.path.basename(final_path))
     except Exception as e:
         LOGGER.error(f"Merge error: {e}")

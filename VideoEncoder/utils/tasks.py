@@ -12,7 +12,13 @@ from pyrogram.errors.exceptions.bad_request_400 import (
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, data, download_dir, video_mimetype
 from ..video_utils.audio_selector import AudioSelect
-from .cmd_parser import parse_command_flags
+from ..video_utils.wm_remover import WatermarkRemoverSelect
+from .cmd_parser import (
+    build_task_opts,
+    effective_task_mode,
+    format_pipeline_summary,
+    parse_command_flags,
+)
 from .direct_link_generator import direct_link_generator
 from .display_progress import progress_for_pyrogram
 from .encoding import get_media_streams
@@ -52,6 +58,8 @@ async def on_task_complete():
             await handle_tasks(message, "url" if _resolve_task_url(message, parsed) else "tg")
         elif "/af" in command:
             await handle_tasks(message, "af")
+        elif command in ("/wr", "/delogo", "/remwm"):
+            await handle_tasks(message, "url" if _resolve_task_url(message, parsed) else "tg")
         elif command in ("/en", "/encode", "/cm", "/compress"):
             await handle_tasks(message, "url" if _resolve_task_url(message, parsed) else "tg")
         else:
@@ -82,12 +90,15 @@ async def handle_tasks(message, mode):
         if _p.get("codec"):
             _c_disp = "H.265" if _p["codec"] == "h265" else "H.264"
             _q_str = f"{_q_str} • {_c_disp}"
+        _pipe_badges = format_pipeline_summary(_p)
+        if _pipe_badges:
+            _q_str = f"{_q_str} • {_pipe_badges}"
         start_task(
             user_id=message.from_user.id if message.from_user else 0,
             chat_id=message.chat.id if message.chat else 0,
             filename=_init_name,
             stage="Downloading",
-            mode=(_p["mode"] if _p["has_flag"] else "copy"),
+            mode=effective_task_mode(_p),
             quality=_q_str,
         )
         msg = await message.reply_text(f"💠 {bsc(f'{BOT_NAME} • INITIALIZING DOWNLOAD...')}")
@@ -119,26 +130,109 @@ async def handle_tasks(message, mode):
         await on_task_complete()
 
 
+async def _run_single_media_pipeline(filepath: str, message, msg, parsed: dict):
+    """
+    Unified multi-flag single-task pipeline:
+      1. Optional Interactive Audio Track Manager (/af or -af flag)
+      2. Optional Watermark Removal (/wr or -wr flag: instant preset/coords OR visual selector)
+      3. Single-Pass FFmpeg (lossless copy OR encode/compress/delogo + trim + crf + preset + metadata + subs)
+      4. Max-Speed Upload (honoring -doc / -vid overrides)
+    """
+    audio_map = None
+
+    # Step 1: Interactive Audio Track Manager when /af or -af is active (unless -mute was explicitly passed)
+    if parsed.get("af") and not parsed.get("mute"):
+        streams = get_media_streams(filepath)
+        audio_count = sum(1 for s in streams if s.get("codec_type") == "audio") if streams else 0
+        if audio_count < 1:
+            # If user ONLY ran /af with no other processing flags, stop cleanly and inform them
+            if parsed.get("cmd") == "/af" and not parsed.get("has_flag") and not parsed.get("wr") and not parsed.get("trim"):
+                await msg.edit(
+                    f"ℹ️ {bsc('THIS FILE HAS NO AUDIO TRACKS.')}\n"
+                    f"{sc('At least 1 audio track is required for')} <code>/af</code>. {sc('Use')} <code>/dl</code> {sc('to process directly.')}"
+                )
+                if os.path.isfile(filepath):
+                    try:
+                        os.remove(filepath)
+                    except OSError:
+                        pass
+                return
+        else:
+            selector = AudioSelect(message._client, message)
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            audio_map, _ = await selector.get_buttons(streams)
+            if audio_map == -1:
+                if os.path.isfile(filepath):
+                    try:
+                        os.remove(filepath)
+                    except OSError:
+                        pass
+                return
+            msg = await message.reply(f"🎬 {bsc(f'{BOT_NAME} • CONTINUING PIPELINE...')}")
+
+    # Step 2: Watermark Removal (-wr / /wr)
+    active_wr_regions = list(parsed.get("wr_regions") or [])
+    if parsed.get("wr") and not active_wr_regions:
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        wr_picker = WatermarkRemoverSelect(message._client, message, filepath)
+        wr_res = await wr_picker.get_regions()
+        if wr_res == -1:
+            if os.path.isfile(filepath):
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+            return
+        active_wr_regions = list(wr_res or [])
+        msg = await message.reply(f"🎬 {bsc(f'{BOT_NAME} • STARTING PROCESS...')}")
+
+    # Recompute effective mode (if user tapped Skip WR and no -en/-cm/-h.264/-h.265 was set, stays lossless copy!)
+    parsed_eff = dict(parsed)
+    parsed_eff["wr"] = bool(active_wr_regions)
+    parsed_eff["wr_regions"] = active_wr_regions
+    eff_mode = effective_task_mode(parsed_eff)
+    task_opts = build_task_opts(parsed_eff, wr_regions_override=active_wr_regions)
+
+    pipe_lbl = format_pipeline_summary(parsed_eff, wr_regions=active_wr_regions)
+    start_hdr = f"🎬 {BOT_NAME} • STARTING PROCESS..."
+    if pipe_lbl:
+        start_hdr = f"🎬 {BOT_NAME} • {pipe_lbl}"
+    try:
+        await msg.edit(f"{bsc(start_hdr)}")
+    except Exception:
+        pass
+
+    await handle_encode(
+        filepath,
+        message,
+        msg,
+        audio_map=audio_map,
+        mode=eff_mode,
+        qualities=parsed["qualities"],
+        custom_name=parsed["custom_name"],
+        codec_override=parsed["codec"],
+        task_opts=task_opts,
+    )
+
+
 async def tg_task(message, msg):
     parsed = parse_command_flags(message.text or message.caption)
     filepath = await handle_tg_down(message, msg)
     if not filepath:
         await msg.edit(f"❌ {bsc('DOWNLOAD FAILED OR NO MEDIA FILE FOUND.')}")
         return
-    await msg.edit(f"🎬 {bsc(f'{BOT_NAME} • STARTING PROCESS...')}")
-    await handle_encode(
-        filepath,
-        message,
-        msg,
-        mode=(parsed["mode"] if parsed["has_flag"] else "copy"),
-        qualities=parsed["qualities"],
-        custom_name=parsed["custom_name"],
-        codec_override=parsed["codec"],
-    )
+    await _run_single_media_pipeline(filepath, message, msg, parsed)
 
 
 async def af_task(message, msg):
     parsed = parse_command_flags(message.text or message.caption)
+    parsed["af"] = True
     url = _resolve_task_url(message, parsed)
     if url:
         filepath = await handle_download_url(message, msg, False, parsed=parsed)
@@ -147,51 +241,7 @@ async def af_task(message, msg):
     if not filepath:
         await msg.edit(f"❌ {bsc('DOWNLOAD FAILED OR NO MEDIA FILE FOUND.')}")
         return
-
-    streams = get_media_streams(filepath)
-    if not streams:
-        await msg.edit(f"❌ {bsc('COULD NOT RETRIEVE MEDIA STREAMS FROM THIS FILE.')}")
-        if os.path.isfile(filepath):
-            os.remove(filepath)
-        return
-
-    audio_count = sum(1 for s in streams if s.get("codec_type") == "audio")
-    if audio_count < 1:
-        await msg.edit(
-            f"ℹ️ {bsc('THIS FILE HAS NO AUDIO TRACKS.')}\n"
-            f"{sc('At least 1 audio track is required for')} <code>/af</code>. {sc('Use')} <code>/dl</code> {sc('to process directly.')}"
-        )
-        if os.path.isfile(filepath):
-            os.remove(filepath)
-        return
-
-    selector = AudioSelect(message._client, message)
-    try:
-        await msg.delete()
-    except Exception:
-        pass
-
-    audio_map, _ = await selector.get_buttons(streams)
-
-    if audio_map == -1:
-        if os.path.isfile(filepath):
-            try:
-                os.remove(filepath)
-            except OSError:
-                pass
-        return
-
-    msg = await message.reply(f"🎬 {bsc(f'{BOT_NAME} • ENCODING WITH CUSTOM AUDIO ORDER...')}")
-    await handle_encode(
-        filepath,
-        message,
-        msg,
-        audio_map=audio_map,
-        mode=(parsed["mode"] if parsed["has_flag"] else "copy"),
-        qualities=parsed["qualities"],
-        custom_name=parsed["custom_name"],
-        codec_override=parsed["codec"],
-    )
+    await _run_single_media_pipeline(filepath, message, msg, parsed)
 
 
 async def url_task(message, msg):
@@ -199,16 +249,7 @@ async def url_task(message, msg):
     filepath = await handle_download_url(message, msg, False, parsed=parsed)
     if not filepath:
         return
-    await msg.edit_text(f"🎬 {bsc(f'{BOT_NAME} • STARTING FFMPEG...')}")
-    await handle_encode(
-        filepath,
-        message,
-        msg,
-        mode=(parsed["mode"] if parsed["has_flag"] else "copy"),
-        qualities=parsed["qualities"],
-        custom_name=parsed["custom_name"],
-        codec_override=parsed["codec"],
-    )
+    await _run_single_media_pipeline(filepath, message, msg, parsed)
 
 
 async def batch_task(message, msg):
@@ -233,6 +274,13 @@ async def batch_task(message, msg):
         await msg.edit(f"❌ {bsc('BATCH SOURCE COULD NOT BE RESOLVED.')}")
         return
 
+    # In unattended batch mode, bare -wr defaults to top-right medium ('tr:m')
+    batch_wr_regions = list(parsed.get("wr_regions") or [])
+    if parsed.get("wr") and not batch_wr_regions:
+        batch_wr_regions = ["tr:m"]
+    eff_mode = effective_task_mode(parsed)
+    task_opts = build_task_opts(parsed, wr_regions_override=batch_wr_regions)
+
     await msg.edit(f"📦 {bsc(f'{BOT_NAME} • BATCH ENCODE STARTED!')}")
     sentfiles = []
     for dirpath, _subdir, files_ in sorted(os.walk(path)):
@@ -248,9 +296,10 @@ async def batch_task(message, msg):
                     fpath,
                     message,
                     msg_,
-                    mode=(parsed["mode"] if parsed["has_flag"] else "copy"),
+                    mode=eff_mode,
                     qualities=parsed["qualities"],
                     codec_override=parsed["codec"],
+                    task_opts=task_opts,
                 )
             except Exception as e:
                 await msg_.edit(f"❌ {bsc('FAILED')}: <code>{html.escape(str(e))}</code>\n<i>{sc('Continuing batch...')}</i>")

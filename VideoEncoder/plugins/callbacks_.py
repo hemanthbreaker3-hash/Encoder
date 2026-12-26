@@ -14,6 +14,7 @@ from ..utils.settings import AudioSettings, CompressSettings, ExtraSettings, Ope
 from ..utils.task_tracker import clear_task, progress_buttons, render_live_progress_card
 from ..utils.ui_style import bsc, sc
 from ..video_utils.audio_selector import sessions
+from ..video_utils.wm_remover import wr_sessions
 from .start import showw_status
 
 
@@ -361,6 +362,13 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
             await CompressSettings(cb.message, user_id=cb.from_user.id)
 
         # Audio Selector Callbacks
+        elif cb.data.startswith("wrsel:"):
+            user_id = cb.from_user.id
+            if user_id in wr_sessions:
+                await wr_sessions[user_id].handle_callback(cb)
+            else:
+                await cb.answer("This watermark removal session has expired.", show_alert=True)
+
         elif cb.data.startswith("audiosel"):
             user_id = cb.from_user.id
             if user_id in sessions:
@@ -477,7 +485,15 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
 async def audiosel_title_listener(client: Client, message):
     if not message.from_user:
         return
-    sess = sessions.get(message.from_user.id)
+    uid = message.from_user.id
+    wsess = wr_sessions.get(uid)
+    if wsess and getattr(wsess, "awaiting_custom", False):
+        try:
+            await wsess.handle_custom_message(message)
+        except Exception as e:
+            LOGGER.warning(f"WatermarkRemover custom input error: {e}")
+        return
+    sess = sessions.get(uid)
     if sess and getattr(sess, "awaiting_title_idx", None) is not None:
         try:
             await sess.handle_title_message(message)

@@ -288,7 +288,7 @@ async def handle_url(url: str, target_path: str, msg, auto_name: bool = False) -
     return final_path
 
 
-async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", qualities=None, custom_name=None, codec_override=None):
+async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", qualities=None, custom_name=None, codec_override=None, task_opts=None):
     """
     Encode or compress `filepath` for one or multiple target qualities (e.g. ['480', '720']),
     uploading each finished output to the user's destination before cleaning up.
@@ -297,7 +297,8 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
         qualities = [None]
 
     user_id = message.from_user.id if message.from_user else message.chat.id
-    if mode != "copy" and await db.get_hardsub(user_id):
+    opts = task_opts or {}
+    if mode != "copy" and (not opts.get("no_sub")) and (not opts.get("wr_only_source")) and await db.get_hardsub(user_id):
         subs = await extract_subs(filepath, msg, user_id)
         if not subs:
             await msg.edit(f"⚠️ {bsc('COULD NOT EXTRACT SUBTITLES FOR HARDSUBBING.')}")
@@ -306,7 +307,7 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
     total_q = len(qualities)
     uploaded_results = []
     last_link = None
-    mode_tag = "LOSSLESS COPY" if mode == "copy" else ("COMPRESS" if mode == "compress" else "ENCODE")
+    mode_tag = "WATERMARK REMOVAL" if opts.get("wr_only_source") else ("LOSSLESS COPY" if mode == "copy" else ("COMPRESS" if mode == "compress" else "ENCODE"))
 
     for idx, q in enumerate(qualities, start=1):
         q_label = format_quality_label(q, mode=mode, codec=codec_override)
@@ -340,6 +341,7 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
             custom_name=custom_name,
             multi_quality=(total_q > 1),
             codec_override=codec_override,
+            task_opts=opts,
         )
 
         if not new_file:
@@ -377,7 +379,14 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
                 pass_info=pass_info,
                 percent=0.0,
             )
-            link = await upload_worker(new_file, message, msg)
+            _up_as = opts.get("upload_as")
+            link = await upload_worker(
+                new_file,
+                message,
+                msg,
+                force_video=(_up_as == "video"),
+                force_doc=(_up_as == "doc"),
+            )
             last_link = link
             uploaded_results.append((q_label, link, None))
         except Exception as e:
