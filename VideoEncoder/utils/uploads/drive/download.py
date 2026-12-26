@@ -101,19 +101,20 @@ class Downloader(DriveAPI):
             if drive_file["mimeType"] == G_DRIVE_DIR_MIME_TYPE:
                 path = self._create_server_dir(dest_root, drive_file["name"])
                 self._downloaded_path = path
-                self.downloadFolder(path, **drive_file)
+                self.downloadFolder(path, file_id=drive_file["id"])
             else:
                 safe_name = _safe_drive_name(name or drive_file["name"], "drive_file")
                 self._downloaded_path = os.path.join(dest_root, safe_name)
-                self.downloadFile(dest_root, safe_name, id=drive_file["id"], mimeType=drive_file.get("mimeType", ""))
+                self.downloadFile(dest_root, safe_name, file_id=drive_file["id"])
         except Exception as e:
             self._output = e
             LOGGER.error(f"Drive download failed: {e}")
         finally:
             self.finish()
 
-    def downloadFolder(self, path: str, **kwargs):
-        files = self._list_drive_dir(kwargs["id"])
+    def downloadFolder(self, path: str, file_id: str = None, **kwargs):
+        folder_id = file_id or kwargs.get("id")
+        files = self._list_drive_dir(folder_id)
         if not files:
             return
         self._list += len(files)
@@ -121,16 +122,17 @@ class Downloader(DriveAPI):
             mime = file_.get("mimeType", "")
             if mime == G_DRIVE_DIR_MIME_TYPE:
                 path_ = self._create_server_dir(path, file_["name"])
-                self.downloadFolder(path_, **file_)
+                self.downloadFolder(path_, file_id=file_["id"])
             elif mime.startswith("application/vnd.google-apps."):
                 # Skip non-binary native Google Docs/Sheets/Slides
                 continue
             else:
-                self.downloadFile(path, _safe_drive_name(file_["name"], "file"), **file_)
+                self.downloadFile(path, _safe_drive_name(file_["name"], "file"), file_id=file_["id"])
 
-    def downloadFile(self, path: str, name: str, **kwargs):
+    def downloadFile(self, path: str, name: str, file_id: str = None, **kwargs):
+        fid = file_id or kwargs.get("id")
         self._name = name
-        request = self.service.files().get_media(fileId=kwargs["id"], supportsAllDrives=True)
+        request = self.service.files().get_media(fileId=fid, supportsAllDrives=True)
         out_fp = os.path.join(path, _safe_drive_name(name, "drive_file"))
         fh = io.FileIO(out_fp, mode="wb")
         try:
