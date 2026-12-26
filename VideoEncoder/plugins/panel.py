@@ -29,7 +29,10 @@ from .. import (
 )
 from ..utils.database.access_db import db
 from ..utils.helper import delete_downloads
+import pickle
+import shutil
 from ..utils.ui_style import bsc, btn, sc
+from ..utils.uploads.drive import TOKEN_PICKLE_PATH, DriveAPI, has_token_pickle
 from ..utils.user_session import get_session_info, start_user_session, stop_user_session
 
 # Pending admin input state keyed by (chat_id, user_id) so /panel works in BOTH DMs and Groups
@@ -145,6 +148,9 @@ async def _render_main_panel():
             ],
             [
                 btn("🔑 User Session (4GB)", callback_data="panel:session", style="success" if sess.get("active") else "primary"),
+                btn("📁 GDrive Token", callback_data="panel:gdrive", style="success" if has_token_pickle() else "primary"),
+            ],
+            [
                 btn("🛠 Bot Controls", callback_data="panel:ops"),
             ],
             [
@@ -204,6 +210,50 @@ async def _render_session_panel():
             [
                 btn("🧪 Test / Reconnect", callback_data="panel:test_session", style="primary"),
                 btn("🗑 Clear Session", callback_data="panel:clear_session", style="danger"),
+            ],
+            [btn("🔙 Back to Panel", callback_data="panel:main")],
+        ]
+    )
+    return text, buttons
+
+
+async def _render_gdrive_panel():
+    exists = has_token_pickle()
+    if exists:
+        sz = os.path.getsize(TOKEN_PICKLE_PATH)
+        status_str = f"✅ Active (token.pickle • {sz / 1024:.1f} KB)"
+        detail = "Ready for Google Drive file & folder downloads (/ddl, /batch, /merge)."
+        try:
+            with open(TOKEN_PICKLE_PATH, "rb") as tf:
+                creds = pickle.load(tf)
+            if getattr(creds, "valid", False):
+                auth_state = "✅ Valid OAuth Credentials"
+            elif getattr(creds, "refresh_token", None):
+                auth_state = "🔄 Refreshable (Auto-Refreshes on Use)"
+            else:
+                auth_state = "⚠️ Expired (Please Re-Upload)"
+        except Exception:
+            auth_state = "⚠️ Unreadable Pickle (Please Re-Upload)"
+    else:
+        status_str = "❌ Not Configured"
+        auth_state = "No token.pickle uploaded"
+        detail = "Upload your Google Drive token.pickle (Owner Private DM only) to download Drive files & folders."
+
+    text = (
+        f"╭── {bsc(f'📁 {BOT_NAME} • GOOGLE DRIVE TOKEN')}\n"
+        f"│ ▸ {sc('Status')}: <code>{status_str}</code>\n"
+        f"│ ▸ {sc('Auth State')}: <code>{auth_state}</code>\n"
+        f"│ ▸ {sc('Scope')}: {sc(detail)}\n"
+        f"│\n"
+        f"│ 🛡 <i>{sc('Security: Stored locally with 0600 permissions, never exported in backups or logs.')}</i>\n"
+        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+    )
+    buttons = InlineKeyboardMarkup(
+        [
+            [btn("📤 Upload / Set token.pickle", callback_data="panel:set_gdrive", style="success")],
+            [
+                btn("🧪 Test Drive Auth", callback_data="panel:test_gdrive", style="primary"),
+                btn("🗑 Delete token.pickle", callback_data="panel:del_gdrive", style="danger"),
             ],
             [btn("🔙 Back to Panel", callback_data="panel:main")],
         ]
@@ -593,6 +643,70 @@ async def panel_callbacks(client, cb: CallbackQuery):
             text, buttons = await _render_session_panel()
             await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
+        elif action == "gdrive":
+            text, buttons = await _render_gdrive_panel()
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+            await cb.answer()
+
+        elif action == "set_gdrive":
+            if cb.from_user.id not in owner:
+                await cb.answer("🔒 Only Bot Owner can upload token.pickle!", show_alert=True)
+                return
+            if cb.message.chat.type != enums.ChatType.PRIVATE:
+                await cb.answer("🔒 For security, upload token.pickle in Private DM with the bot!", show_alert=True)
+                return
+            _panel_input_state[cid_key] = {
+                "action": "set_gdrive",
+                "expires": time.time() + _INPUT_TIMEOUT,
+                "panel_msg": cb.message,
+            }
+            await cb.message.edit_text(
+                f"╭── {bsc('📤 UPLOAD GOOGLE DRIVE TOKEN.PICKLE')}\n"
+                f"│ {sc('Send your')} <code>token.pickle</code> {sc('file as a document now.')}\n"
+                f"│ <i>{sc('Your uploaded file message will be deleted immediately after saving for security.')}</i>\n"
+                f"│ <i>{sc('Timeout')}: {_INPUT_TIMEOUT}s</i>\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
+                reply_markup=InlineKeyboardMarkup([[btn("✖️ Cancel", callback_data="panel:gdrive", style="danger")]]),
+            )
+            await cb.answer()
+
+        elif action == "test_gdrive":
+            if not has_token_pickle():
+                await cb.answer("No token.pickle uploaded yet!", show_alert=True)
+                return
+            await cb.answer("🧪 Testing Google Drive authentication...")
+            try:
+                def _test_drive():
+                    api = DriveAPI()
+                    about = api.service.about().get(fields="user(displayName,emailAddress)").execute()
+                    return about.get("user", {})
+                uinfo = await asyncio.to_thread(_test_drive)
+                d_name = html.escape(str(uinfo.get("displayName") or "Google Drive User"))
+                await cb.message.reply_text(
+                    f"<b>✅ Google Drive Authenticated!</b>\n"
+                    f"<b>• Account:</b> <code>{d_name}</code>\n"
+                    f"<b>• Status:</b> <code>Ready for files &amp; folders (/ddl, /batch, /merge)</code>"
+                )
+            except Exception as de:
+                await cb.message.reply_text(f"<b>❌ Drive Auth Failed:</b> <code>{html.escape(str(de)[:300])}</code>")
+            text, buttons = await _render_gdrive_panel()
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
+        elif action == "del_gdrive":
+            if cb.from_user.id not in owner:
+                await cb.answer("🔒 Only Bot Owner can delete token.pickle!", show_alert=True)
+                return
+            if os.path.isfile(TOKEN_PICKLE_PATH):
+                try:
+                    os.remove(TOKEN_PICKLE_PATH)
+                except OSError:
+                    pass
+                await cb.answer("🗑 token.pickle deleted!", show_alert=True)
+            else:
+                await cb.answer("No token.pickle found.", show_alert=True)
+            text, buttons = await _render_gdrive_panel()
+            await cb.message.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+
         elif action == "toggle_fwd":
             page = int(parts[2]) if len(parts) > 2 else 0
             cur = await db.get_auto_forward()
@@ -870,7 +984,50 @@ async def panel_input_listener(client: Client, message: Message):
     _panel_input_state.pop(key, None)
 
     try:
-        if action == "add_ch":
+        if action == "set_gdrive":
+            if message.from_user.id not in owner or message.chat.type != enums.ChatType.PRIVATE:
+                await message.reply_text("<b>🔒 Owner Private DM only.</b>")
+                return
+            if not message.document:
+                await message.reply_text("<b>❌ Please upload <code>token.pickle</code> as a file/document.</b>")
+                return
+            tmp_tok = os.path.join(download_dir, f"tmp_tok_{int(time.time())}.pickle")
+            os.makedirs(download_dir, exist_ok=True)
+            try:
+                dl_p = await message.download(file_name=tmp_tok)
+                if not dl_p or not os.path.isfile(dl_p):
+                    raise RuntimeError("Failed to download uploaded file.")
+                with open(dl_p, "rb") as tf:
+                    creds = pickle.load(tf)
+                if not (hasattr(creds, "token") or hasattr(creds, "refresh_token")):
+                    raise ValueError("File is not a valid Google OAuth token.pickle.")
+                shutil.move(dl_p, TOKEN_PICKLE_PATH)
+                try:
+                    os.chmod(TOKEN_PICKLE_PATH, 0o600)
+                except OSError:
+                    pass
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                await message.reply_text(
+                    f"<b>✅ Google Drive <code>token.pickle</code> Saved Securely!</b>\n"
+                    f"<i>You can now download Google Drive files &amp; folders in /ddl, /batch, and /merge.</i>"
+                )
+            except Exception as te:
+                if os.path.isfile(tmp_tok):
+                    try:
+                        os.remove(tmp_tok)
+                    except OSError:
+                        pass
+                await message.reply_text(f"<b>❌ Invalid token.pickle:</b> <code>{html.escape(str(te)[:300])}</code>")
+            text, buttons = await _render_gdrive_panel()
+            try:
+                await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+            except Exception:
+                pass
+
+        elif action == "add_ch":
             targets = await _resolve_targets(client, message)
             if not targets:
                 await message.reply_text("<b>❌ Could not parse any channel ID or username.</b>")

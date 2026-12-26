@@ -5,6 +5,7 @@ import html
 import io
 import math
 import os
+import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from signal import SIG_DFL, signal
@@ -27,6 +28,11 @@ if SIGPIPE:
     signal(SIGPIPE, SIG_DFL)
 
 
+def _safe_drive_name(name: str, fallback: str = "drive_item") -> str:
+    clean = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (name or "").strip()).strip(". ")
+    return clean[:180] if clean else fallback
+
+
 class Downloader(DriveAPI):
     def __init__(self):
         super(Downloader, self).__init__()
@@ -37,6 +43,7 @@ class Downloader(DriveAPI):
         self._output = None
         self._progress = None
         self._is_finished = False
+        self._downloaded_path = None
 
     def finish(self):
         self._is_finished = True
@@ -50,7 +57,7 @@ class Downloader(DriveAPI):
         return drive_file["name"]
 
     def _create_server_dir(self, current_path: str, folder_name: str) -> str:
-        path = os.path.join(current_path, folder_name)
+        path = os.path.join(current_path, _safe_drive_name(folder_name, "folder"))
         os.makedirs(path, exist_ok=True)
         return path
 
@@ -82,7 +89,9 @@ class Downloader(DriveAPI):
                 break
         return files
 
-    def download(self, file_id: str, name: str):
+    def download(self, file_id: str, name: str, target_dir: str = None):
+        dest_root = target_dir or dir
+        os.makedirs(dest_root, exist_ok=True)
         try:
             drive_file = (
                 self.service.files()
@@ -90,10 +99,13 @@ class Downloader(DriveAPI):
                 .execute()
             )
             if drive_file["mimeType"] == G_DRIVE_DIR_MIME_TYPE:
-                path = self._create_server_dir(dir, drive_file["name"])
+                path = self._create_server_dir(dest_root, drive_file["name"])
+                self._downloaded_path = path
                 self.downloadFolder(path, **drive_file)
             else:
-                self.downloadFile(dir, **drive_file)
+                safe_name = _safe_drive_name(name or drive_file["name"], "drive_file")
+                self._downloaded_path = os.path.join(dest_root, safe_name)
+                self.downloadFile(dest_root, safe_name, id=drive_file["id"], mimeType=drive_file.get("mimeType", ""))
         except Exception as e:
             self._output = e
             LOGGER.error(f"Drive download failed: {e}")
@@ -106,15 +118,21 @@ class Downloader(DriveAPI):
             return
         self._list += len(files)
         for file_ in files:
-            if file_["mimeType"] == G_DRIVE_DIR_MIME_TYPE:
+            mime = file_.get("mimeType", "")
+            if mime == G_DRIVE_DIR_MIME_TYPE:
                 path_ = self._create_server_dir(path, file_["name"])
                 self.downloadFolder(path_, **file_)
+            elif mime.startswith("application/vnd.google-apps."):
+                # Skip non-binary native Google Docs/Sheets/Slides
+                continue
             else:
-                self.downloadFile(path, **file_)
+                self.downloadFile(path, _safe_drive_name(file_["name"], "file"), **file_)
 
     def downloadFile(self, path: str, name: str, **kwargs):
+        self._name = name
         request = self.service.files().get_media(fileId=kwargs["id"], supportsAllDrives=True)
-        fh = io.FileIO(os.path.join(path, name), mode="wb")
+        out_fp = os.path.join(path, _safe_drive_name(name, "drive_file"))
+        fh = io.FileIO(out_fp, mode="wb")
         try:
             downloader = MediaIoBaseDownload(fh, request, chunksize=50 * 1024 * 1024)
             c_time = time.time()
@@ -140,23 +158,73 @@ class Downloader(DriveAPI):
                     )
         except Exception as e:
             LOGGER.error(f"Drive downloadFile error: {e}")
+            raise
         else:
             self._completed += 1
         finally:
             fh.close()
 
+    async def download_to_dir(self, msg, url: str, dest_dir: str, allow_folder: bool = True) -> tuple[str, str]:
+        """
+        Download a Google Drive file OR folder recursively into `dest_dir`.
+        Returns (local_file_or_folder_path, original_drive_name).
+        """
+        file_id = _get_file_id(url)
+        if not file_id:
+            raise RuntimeError("Could not extract Google Drive file/folder ID from link.")
+        drive_file = await asyncio.to_thread(
+            lambda: self.service.files()
+            .get(fileId=file_id, fields="id, name, mimeType", supportsAllDrives=True)
+            .execute()
+        )
+        orig_name = drive_file.get("name") or "drive_item"
+        if drive_file.get("mimeType") == G_DRIVE_DIR_MIME_TYPE and not allow_folder:
+            raise RuntimeError("This is a Google Drive folder. Use /batch or /merge for folders.")
+
+        self._name = orig_name
+        self._completed = 0
+        self._list = 1
+        self._output = None
+        self._progress = None
+        self._is_finished = False
+        self._downloaded_path = None
+
+        submit_thread(self.download, file_id, orig_name, dest_dir)
+        while not self._is_finished:
+            if self._progress:
+                try:
+                    await msg.edit(text=self._progress)
+                except MessageNotModified:
+                    pass
+                except Exception:
+                    pass
+                await asyncio.sleep(3)
+            else:
+                await asyncio.sleep(1)
+
+        if isinstance(self._output, HttpError):
+            raise RuntimeError(f"Drive Error: {self._output._get_reason()}")
+        if isinstance(self._output, Exception):
+            raise RuntimeError(f"Drive Download Failed: {self._output}")
+        if not self._downloaded_path or not os.path.exists(self._downloaded_path):
+            raise RuntimeError("Drive download completed but output path was not found.")
+        return self._downloaded_path, orig_name
+
     async def handle_drive(self, msg, url: str, custom_file_name: str, batch: bool):
         file_id = _get_file_id(url)
+        if not file_id:
+            await msg.edit("<b>❌ Invalid Google Drive URL.</b>")
+            return None
         drive_file = (
             self.service.files()
             .get(fileId=file_id, fields="id, name, mimeType", supportsAllDrives=True)
             .execute()
         )
         if drive_file["mimeType"] == G_DRIVE_DIR_MIME_TYPE and not batch:
-            await msg.edit("<b>⚠️ This is a Google Drive folder. Use <code>/batch</code> instead.</b>")
+            await msg.edit("<b>⚠️ This is a Google Drive folder. Use <code>/batch</code> or <code>/merge</code> instead.</b>")
             raise IndexError
         self._name = self.name(file_id)
-        submit_thread(self.download, file_id, custom_file_name)
+        submit_thread(self.download, file_id, custom_file_name, dir)
         while not self._is_finished:
             if self._progress:
                 try:

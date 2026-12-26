@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import time
 import urllib.parse
+import tarfile
 import urllib.request
+import zipfile
 
 from pyrogram import Client, filters
 from pyrogram.types import (
@@ -1485,6 +1487,165 @@ _MERGE_DEBOUNCE_SEC = 2.0
 _VIDEO_EXTS = (".mkv", ".mp4", ".mov", ".avi", ".webm", ".ts", ".m4v", ".flv")
 _AUDIO_EXTS = (".m4a", ".aac", ".mp3", ".opus", ".ogg", ".ac3", ".eac3", ".flac", ".wav", ".mka", ".dts")
 _SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup")
+_ARCHIVE_EXTS = (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".zip", ".rar", ".7z", ".tar")
+
+
+def _is_archive_name(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return any(low.endswith(ext) for ext in _ARCHIVE_EXTS)
+
+
+def _strip_archive_ext(name: str) -> str:
+    s = (name or "").strip()
+    low = s.lower()
+    for ext in _ARCHIVE_EXTS:
+        if low.endswith(ext):
+            return s[:-len(ext)].strip(" ._-") or s
+    stem, _ = os.path.splitext(s)
+    return stem.strip(" ._-") or s
+
+
+def _is_gdrive_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return ("drive.google.com" in low) or ("docs.google.com" in low)
+
+
+def _natural_sort_key(text: str):
+    return [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", str(text or ""))]
+
+
+async def _extract_archive_to_dir(archive_path: str, extract_dir: str):
+    os.makedirs(extract_dir, exist_ok=True)
+    low = archive_path.lower()
+
+    if low.endswith(".zip"):
+        def _unzip():
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    rel = os.path.normpath(member.filename).lstrip("/\\")
+                    if rel.startswith("..") or "__MACOSX" in rel.split(os.sep):
+                        continue
+                    dest = os.path.join(extract_dir, rel)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with zf.open(member) as src_f, open(dest, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+        await asyncio.to_thread(_unzip)
+        return
+
+    if low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
+        def _untar():
+            with tarfile.open(archive_path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    rel = os.path.normpath(member.name).lstrip("/\\")
+                    if rel.startswith("..") or "__MACOSX" in rel.split(os.sep):
+                        continue
+                    dest = os.path.join(extract_dir, rel)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    src_f = tf.extractfile(member)
+                    if src_f:
+                        with src_f, open(dest, "wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+        await asyncio.to_thread(_untar)
+        return
+
+    if shutil.which("7z"):
+        rc, _, err = await _run_cmd(["7z", "x", "-y", f"-o{extract_dir}", archive_path], timeout=900)
+        if rc == 0:
+            return
+    if low.endswith(".rar") and shutil.which("unrar"):
+        rc, _, err = await _run_cmd(["unrar", "x", "-o+", archive_path, extract_dir + "/"], timeout=900)
+        if rc == 0:
+            return
+    raise RuntimeError(f"Could not extract archive: {os.path.basename(archive_path)}")
+
+
+def _collect_media_from_path(root_path: str, video_files: list, audio_tracks: list, sub_tracks: list, default_lang: str = None):
+    if os.path.isfile(root_path):
+        low = root_path.lower()
+        if low.endswith(_AUDIO_EXTS):
+            audio_tracks.append((root_path, default_lang or "und"))
+        elif low.endswith(_SUB_EXTS):
+            sub_tracks.append((root_path, default_lang or "eng"))
+        elif low.endswith(_VIDEO_EXTS):
+            video_files.append(root_path)
+        return
+
+    if not os.path.isdir(root_path):
+        return
+
+    all_files = []
+    for dp, dirs, fnames in os.walk(root_path):
+        dirs[:] = sorted([d for d in dirs if d != "__MACOSX" and not d.startswith(".")], key=_natural_sort_key)
+        for fn in sorted(fnames, key=_natural_sort_key):
+            if fn.startswith("."):
+                continue
+            all_files.append(os.path.join(dp, fn))
+
+    all_files.sort(key=lambda p: _natural_sort_key(os.path.relpath(p, root_path)))
+    for fp in all_files:
+        low = fp.lower()
+        if low.endswith(_VIDEO_EXTS):
+            video_files.append(fp)
+        elif low.endswith(_AUDIO_EXTS):
+            audio_tracks.append((fp, default_lang or "und"))
+        elif low.endswith(_SUB_EXTS):
+            sub_tracks.append((fp, default_lang or "eng"))
+
+
+async def _lossless_concat_audios(audio_files: list, out_path: str, workdir: str, status: Message, meta_tag: str = None) -> str:
+    """Concatenate 2+ audio files losslessly first; auto-fallback to clean AAC .m4a if codecs differ."""
+    list_txt = os.path.join(workdir, "audio_concat.txt")
+    with open(list_txt, "w", encoding="utf-8") as lf:
+        for ap in audio_files:
+            escaped = os.path.abspath(ap).replace("'", "'\\''")
+            lf.write(f"file '{escaped}'\n")
+
+    cmd_copy = [
+        "ffmpeg", "-hide_banner", "-y",
+        "-f", "concat", "-safe", "0",
+        "-i", list_txt,
+        "-c", "copy",
+    ]
+    if meta_tag:
+        cmd_copy += ["-metadata", f"title={meta_tag}"]
+    cmd_copy.append(out_path)
+
+    try:
+        await status.edit_text(f"🎵 {bsc(f'MERGING {len(audio_files)} AUDIO FILES (LOSSLESS)...')}")
+    except Exception:
+        pass
+
+    rc, _, _ = await _run_cmd(cmd_copy, timeout=900)
+    if rc == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        return out_path
+
+    fallback_out = os.path.splitext(out_path)[0] + ".m4a"
+    try:
+        await status.edit_text(f"🎵 {bsc(f'MERGING {len(audio_files)} MIXED AUDIO FILES (AAC)...')}")
+    except Exception:
+        pass
+
+    cmd_re = ["ffmpeg", "-hide_banner", "-y"]
+    for ap in audio_files:
+        cmd_re += ["-i", ap]
+    f_inputs = "".join(f"[{i}:a:0]" for i in range(len(audio_files)))
+    cmd_re += [
+        "-filter_complex", f"{f_inputs}concat=n={len(audio_files)}:v=0:a=1[aout]",
+        "-map", "[aout]",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+    ]
+    if meta_tag:
+        cmd_re += ["-metadata", f"title={meta_tag}"]
+    cmd_re.append(fallback_out)
+
+    rc2, _, err2 = await _run_cmd(cmd_re, timeout=1200)
+    if rc2 != 0 or not os.path.isfile(fallback_out) or os.path.getsize(fallback_out) == 0:
+        raise RuntimeError(err2[-350:] if err2 else "Audio merge failed.")
+    return fallback_out
 
 _EN_CM_FLAG_RE = re.compile(r"(?:^|\s)-{1,2}(?:en|encode|cm|compress)(?=\s|$)", re.IGNORECASE)
 
@@ -1535,11 +1696,20 @@ def _classify_tg_msg(msg: Message) -> str | None:
         return "audio"
     if _is_sub_like(msg):
         return "sub"
+    if msg and msg.document:
+        fname = (msg.document.file_name or "").lower()
+        mime = (msg.document.mime_type or "").lower()
+        if _is_archive_name(fname) or any(k in mime for k in ("zip", "rar", "7z", "tar", "compressed")):
+            return "archive"
     return None
 
 
 def _classify_url(url: str) -> str:
+    if _is_gdrive_url(url):
+        return "gdrive"
     clean = url.split("?")[0].lower()
+    if _is_archive_name(clean):
+        return "archive"
     if clean.endswith(_AUDIO_EXTS):
         return "audio"
     if clean.endswith(_SUB_EXTS):
@@ -1735,16 +1905,18 @@ async def merge_command(client: Client, message: Message):
     merge_task_opts = build_task_opts(parsed, wr_regions_override=merge_wr_regions)
 
     name_arg = parsed.get("custom_name") or ""
-    if not name_arg and not init_urls and not has_en_cm and arg_str and not arg_str.startswith("-"):
+    if not name_arg and not init_urls and not has_en_cm and not has_wr and arg_str and not arg_str.startswith("-"):
         name_arg = arg_str
 
+    has_explicit_name = bool(name_arg)
     out_name = (
         _sanitize_filename(name_arg, f"{BOT_NAME}_Merged_{int(time.time())}.mkv")
         if name_arg
-        else f"{BOT_NAME}_Merged_{int(time.time())}.mkv"
+        else "Auto (Original Fetched Name)"
     )
-    if not os.path.splitext(out_name)[1]:
-        out_name += ".mkv"
+    if has_explicit_name and not os.path.splitext(out_name)[1]:
+        _ext_ov = (merge_task_opts.get("ext") or "mkv").lower()
+        out_name += f".{_ext_ov}"
 
     uid = message.from_user.id
     key = (message.chat.id, uid)
@@ -1794,6 +1966,7 @@ async def merge_command(client: Client, message: Message):
         "chat_id": message.chat.id,
         "origin_msg": message,
         "out_name": out_name,
+        "has_explicit_name": has_explicit_name,
         "post_mode": post_mode,
         "qualities": qualities,
         "codec": codec_ov,
@@ -1806,6 +1979,18 @@ async def merge_command(client: Client, message: Message):
         "awaiting_lang_idx": None,
         "debounce_task": None,
     }
+    auto_pack = (
+        len(items) >= 1
+        and all(it.get("media_type") in ("archive", "gdrive") for it in items)
+    )
+    if auto_pack:
+        msess["running"] = True
+        status_msg = await message.reply_text(
+            f"📦 {bsc(f'{BOT_NAME} • AUTO-MERGE STARTED (DOWNLOAD → EXTRACT → MERGE)...')}"
+        )
+        asyncio.create_task(_execute_video_merge(client, status_msg, msess))
+        return
+
     _MERGE_SESSIONS[key] = msess
 
     if items:
@@ -2473,12 +2658,34 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
         video_files = []
         audio_tracks = []   # list of (path, lang)
         sub_tracks = []     # list of (path, lang)
+        has_explicit_name = bool(msess.get("has_explicit_name"))
+        fetched_base_name = None
 
-        # ── STAGE 1: STRICTLY SEQUENTIAL 1-BY-1 DOWNLOAD ──
+        # ── STAGE 1: STRICTLY SEQUENTIAL 1-BY-1 DOWNLOAD (TG / DIRECT URL / GDRIVE FILE & FOLDER / ARCHIVE) ──
         for idx, it in enumerate(items, 1):
             part_dir = os.path.join(workdir, f"p{idx:03d}")
             os.makedirs(part_dir, exist_ok=True)
-            if it["kind"] == "url":
+            if it["kind"] == "url" and _is_gdrive_url(it["url"]):
+                from ..utils.uploads.drive.download import Downloader as GDriveDownloader
+                update_task(
+                    stage=f"Downloading Drive [{idx}/{len(items)}]",
+                    filename=it["name"],
+                    percent=0.0,
+                    processed="0 B",
+                    total="Drive API",
+                    speed="Connecting...",
+                    elapsed="0s",
+                    eta="Calculating...",
+                )
+                try:
+                    await status.edit_text(f"📥 {bsc(f'DOWNLOADING FROM GOOGLE DRIVE [{idx}/{len(items)}]...')}")
+                except Exception:
+                    pass
+                gd = GDriveDownloader()
+                p, orig_gd_name = await gd.download_to_dir(status, it["url"], part_dir, allow_folder=True)
+                if not fetched_base_name and orig_gd_name:
+                    fetched_base_name = _strip_archive_ext(orig_gd_name)
+            elif it["kind"] == "url":
                 update_task(
                     stage=f"Downloading Link [{idx}/{len(items)}]",
                     filename=it["name"],
@@ -2505,14 +2712,35 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
                 except Exception:
                     pass
                 p = await handle_url(it["url"], part_dir, status, auto_name=True)
+                if not fetched_base_name and p:
+                    fetched_base_name = _strip_archive_ext(os.path.basename(p))
             else:
                 p = await _download_tg_item_sequential(client, it["msg"], status, part_dir, idx, len(items))
+                if not fetched_base_name and p:
+                    fetched_base_name = _strip_archive_ext(os.path.basename(p))
+
+            if os.path.isdir(p):
+                _collect_media_from_path(p, video_files, audio_tracks, sub_tracks, default_lang=it.get("lang"))
+                continue
+            if os.path.isfile(p) and _is_archive_name(p):
+                ext_dir = os.path.join(part_dir, "extracted")
+                try:
+                    await status.edit_text(f"📦 {bsc(f'EXTRACTING ARCHIVE: {os.path.basename(p)[:40]}...')}")
+                except Exception:
+                    pass
+                await _extract_archive_to_dir(p, ext_dir)
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+                _collect_media_from_path(ext_dir, video_files, audio_tracks, sub_tracks, default_lang=it.get("lang"))
+                continue
 
             mtype = it.get("media_type", "video")
             low_p = p.lower()
-            if mtype == "video" and low_p.endswith(_AUDIO_EXTS):
+            if mtype in ("video", "archive", "gdrive") and low_p.endswith(_AUDIO_EXTS):
                 mtype = "audio"
-            elif mtype == "video" and low_p.endswith(_SUB_EXTS):
+            elif mtype in ("video", "archive", "gdrive") and low_p.endswith(_SUB_EXTS):
                 mtype = "sub"
 
             if mtype == "audio":
@@ -2522,8 +2750,44 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
             else:
                 video_files.append(p)
 
+        # Resolve output filename from original fetched name (just changing extension) when -n was NOT explicitly set
+        _ext_ov = (merge_task_opts.get("ext") or "").lower()
+        if not has_explicit_name:
+            base_stem = fetched_base_name
+            if not base_stem:
+                if video_files:
+                    base_stem = os.path.splitext(os.path.basename(video_files[0]))[0]
+                elif audio_tracks:
+                    base_stem = os.path.splitext(os.path.basename(audio_tracks[0][0]))[0]
+                else:
+                    base_stem = f"{BOT_NAME}_Merged_{int(time.time())}"
+            if not video_files and len(audio_tracks) >= 2:
+                a_ext = f".{_ext_ov}" if _ext_ov else (os.path.splitext(audio_tracks[0][0])[1].lower() or ".m4a")
+                out_name = _sanitize_filename(f"{base_stem}{a_ext}", f"{BOT_NAME}_Merged.m4a")
+            else:
+                v_ext = f".{_ext_ov}" if _ext_ov else ".mkv"
+                out_name = _sanitize_filename(f"{base_stem}{v_ext}", f"{BOT_NAME}_Merged.mkv")
+
+        # Support Audio + Audio merge when no video files are present
+        if not video_files and len(audio_tracks) >= 2:
+            meta_tag = None
+            if (not merge_task_opts.get("no_meta")) and await db.get_metadata_w(uid):
+                meta_tag = await db.get_user_metadata(uid) or await db.get_custom_metadata() or f"Encoded By {BOT_HANDLE}"
+            audio_out = await _lossless_concat_audios(
+                [ap for ap, _ in audio_tracks],
+                os.path.join(out_dir, out_name),
+                workdir,
+                status,
+                meta_tag=meta_tag,
+            )
+            _cleanup_dir(workdir)
+            _m_up = merge_task_opts.get("upload_as")
+            await upload_to_tg(audio_out, origin_msg, status, force_video=(_m_up == "video"), force_doc=(_m_up == "doc"))
+            await _finish_upload_status(status, origin_msg, os.path.basename(audio_out))
+            return
+
         if not video_files:
-            raise RuntimeError("At least one video file is required to merge.")
+            raise RuntimeError("No video files (or 2+ audio files) found to merge.")
 
         # Apply active metadata tag losslessly when metadata is enabled in /settings
         meta_tag = None
