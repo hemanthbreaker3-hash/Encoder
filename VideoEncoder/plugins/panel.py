@@ -6,7 +6,7 @@ import time
 from os import execl as osexecl
 from sys import executable
 
-from pyrogram import Client, filters
+from pyrogram import Client, enums, filters
 from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
@@ -22,6 +22,7 @@ from .. import (
     LOGGER,
     app,
     data,
+    download_dir,
     everyone,
     log,
     owner,
