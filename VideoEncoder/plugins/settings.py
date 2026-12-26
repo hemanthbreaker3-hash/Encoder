@@ -19,6 +19,7 @@ from ..utils.helper import check_chat, output
 from ..utils.audio_lang import format_lang_label, normalize_iso_lang
 from ..utils.settings import CaptionFontSettings, DefaultAudioLangSettings, OpenSettings, UserCustomSettings, _collect_user_summary
 from ..utils.ui_style import bsc, btn, sc
+from ..utils.user_media_prefs import clear_user_thumb_cache, get_user_thumb_path
 
 # Pending per-user settings input state keyed by (chat_id, user_id)
 _user_set_state = {}
@@ -213,6 +214,7 @@ async def user_settings_callbacks(client: Client, cb: CallbackQuery):
 
         elif action == "del_thumb":
             await db.set_thumbnail(uid, None)
+            clear_user_thumb_cache(uid)
             await cb.answer("🗑 Custom thumbnail deleted!", show_alert=True)
             await UserCustomSettings(cb.message, user_id=uid)
 
@@ -320,6 +322,8 @@ async def user_settings_input_listener(client: Client, message: Message):
                 await message.reply_text(f"❌ {bsc('PLEASE SEND A PHOTO TO SET YOUR THUMBNAIL.')}")
                 return
             await db.set_thumbnail(uid, message.photo.file_id)
+            clear_user_thumb_cache(uid)
+            await get_user_thumb_path(uid, custom_thumb=message.photo.file_id)
             await message.reply_text(f"✅ {bsc('PERSONAL THUMBNAIL SAVED!')}")
             await UserCustomSettings(panel_msg, user_id=uid)
 

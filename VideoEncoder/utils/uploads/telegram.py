@@ -18,6 +18,7 @@ from ..encoding import get_codec, get_duration, get_thumbnail, get_width_height
 from ..languages import extract_audio_languages
 from ..ui_style import bsc, sc
 from ..user_session import TWO_GB_LIMIT_BYTES, get_session_info, get_user_client
+from ..user_media_prefs import get_user_thumb_path
 
 _BOLD_TAG_RE = re.compile(r"</?(?:b|strong)\s*>", re.IGNORECASE)
 
@@ -32,26 +33,8 @@ _thumb_dl_locks = {}
 
 
 async def _get_cached_custom_thumb(user_id: int, custom_thumb: str):
-    """Download user's custom thumbnail ONCE and reuse from local disk cache (0ms delay on repeat/parallel uploads)."""
-    if not custom_thumb:
-        return None, False
-    cache_dir = os.path.join(download_dir, "thumb_cache")
-    os.makedirs(cache_dir, exist_ok=True)
-    key_hash = hashlib.md5(f"{user_id}:{custom_thumb}".encode("utf-8", errors="ignore")).hexdigest()[:16]
-    cached_path = os.path.join(cache_dir, f"u{user_id}_{key_hash}.jpg")
-    if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
-        return cached_path, True
-    lock = _thumb_dl_locks.setdefault(cached_path, asyncio.Lock())
-    async with lock:
-        if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
-            return cached_path, True
-        try:
-            dl = await app.download_media(custom_thumb, file_name=cached_path)
-            if dl and os.path.isfile(dl) and os.path.getsize(dl) > 0:
-                return dl, True
-        except Exception as e:
-            LOGGER.warning(f"Custom thumbnail download failed, falling back to auto-thumb: {e}")
-    return None, False
+    """Download & normalize user's custom thumbnail ONCE (320x320 RGB JPEG <= 195KB) and reuse from disk cache."""
+    return await get_user_thumb_path(user_id, custom_thumb=custom_thumb)
 
 
 async def _resolve_upload_limit() -> tuple[int, int, str]:
@@ -361,7 +344,7 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_
 
     c_time = time.time()
     filename = os.path.basename(new_file)
-    user_id = message.from_user.id
+    user_id = message.from_user.id if getattr(message, 'from_user', None) else message.chat.id
     file_size = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
 
     # Run DB fetches and FFprobe metadata in parallel off the event loop (zero MTProto stall)

@@ -11,6 +11,7 @@ from ..utils.helper import check_chat
 from ..utils.ui_style import bsc, sc
 from ..utils.uploads.drive.upload import Uploader
 from ..utils.uploads.telegram import upload_doc, upload_video
+from ..utils.user_media_prefs import get_user_thumb_path
 
 
 @app.on_message(filters.command("dupload"))
@@ -30,8 +31,10 @@ async def docupload(client, message):
     reply = await message.reply(f"📤 {bsc('UPLOADING DOCUMENT')}: <code>{html.escape(file)}</code>...")
     filename = os.path.basename(file)
 
+    uid = message.from_user.id if getattr(message, "from_user", None) else message.chat.id
+    custom_thumb, _ = await get_user_thumb_path(uid)
     try:
-        await upload_doc(message, reply, c_time, filename, file)
+        await upload_doc(message, reply, c_time, filename, file, thumb=custom_thumb)
     except Exception as e:
         await reply.edit(f"❌ {bsc('ERROR WHILE UPLOADING')}: <code>{html.escape(str(e))}</code>")
     else:
@@ -53,8 +56,12 @@ async def videoupload(client, message):
         return
 
     filename = os.path.basename(file)
+    uid = message.from_user.id if getattr(message, "from_user", None) else message.chat.id
     duration = get_duration(file) or 0
-    thumb = get_thumbnail(file, download_dir, duration / 4 if duration > 0 else 0)
+    thumb, thumb_is_cached = await get_user_thumb_path(uid)
+    if not thumb:
+        thumb = get_thumbnail(file, download_dir, duration / 4 if duration > 0 else 0)
+        thumb_is_cached = False
     width, height = get_width_height(file)
     reply = await message.reply_text(f"📤 {bsc('UPLOADING VIDEO')}: <code>{html.escape(file)}</code>...")
     try:
@@ -64,7 +71,7 @@ async def videoupload(client, message):
     else:
         await reply.delete()
     finally:
-        if thumb and os.path.isfile(thumb):
+        if thumb and (not thumb_is_cached) and os.path.isfile(thumb):
             try:
                 os.remove(thumb)
             except OSError:

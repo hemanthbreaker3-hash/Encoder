@@ -48,6 +48,7 @@ from ..utils.languages import _lookup_lang
 from ..utils.task_tracker import clear_task, progress_buttons, render_live_progress_card, start_task, update_task
 from ..utils.ui_style import bsc, btn, sc
 from ..utils.uploads.telegram import _get_target_channels, upload_to_tg, upload_via_user_session
+from ..utils.user_media_prefs import build_ffmpeg_metadata_args, get_user_thumb_path, resolve_user_metadata
 from ..utils.tg_stream_proxy import TelegramStreamProxy
 from ..utils.user_session import get_user_client
 
@@ -812,8 +813,10 @@ async def trim_command(client: Client, message: Message):
         base, ext = os.path.splitext(os.path.basename(in_path))
         ext = ext or ".mkv"
         v_map = _pick_primary_video_map(in_path)
-        def_alang = await db.get_default_audio_lang(message.from_user.id)
+        trim_uid = message.from_user.id if getattr(message, "from_user", None) else message.chat.id
+        def_alang = await db.get_default_audio_lang(trim_uid)
         trim_alang_args = build_default_audio_lang_args(in_path, def_alang, probed_langs=(await probe_audio_langs_async(in_path)) if def_alang else None)
+        trim_meta_tag = await resolve_user_metadata(trim_uid, no_meta=bool(parsed_trim.get("no_meta")))
 
         ok_count = 0
         fail_count = 0
@@ -847,6 +850,13 @@ async def trim_command(client: Client, message: Message):
                 ]
                 if end_s is not None and end_s > start_s:
                     cmd.extend(["-t", f"{max(0.05, end_s - start_s):.3f}"])
+                clip_meta_args = build_ffmpeg_metadata_args(
+                    trim_meta_tag,
+                    include_video=True,
+                    include_audio=True,
+                    include_subs=True,
+                    is_mp4=out_path.lower().endswith((".mp4", ".mov", ".m4v")),
+                )
                 cmd.extend([
                     "-map", v_map, "-map", "0:a?", "-map", "0:s?",
                     "-c", "copy",
@@ -854,6 +864,7 @@ async def trim_command(client: Client, message: Message):
                     "-avoid_negative_ts", "make_zero",
                     "-ignore_unknown",
                     *trim_alang_args,
+                    *clip_meta_args,
                     out_path,
                 ])
                 rc, _, err = await _run_cmd(cmd, timeout=900)
@@ -1002,9 +1013,13 @@ async def sample_command(client: Client, message: Message):
         os.makedirs(out_dir, exist_ok=True)
         out_path = None
 
+        sample_uid = message.from_user.id if getattr(message, "from_user", None) else message.chat.id
+        sample_meta_tag = await resolve_user_metadata(sample_uid)
+
         async def _cut_sample_from_source(src_input: str, base_name: str, src_ext: str, v_map: str, start_s: float, is_remote: bool):
             http_args = _http_ffmpeg_input_args(src_input) if is_remote else []
             mp4_path = os.path.join(out_dir, f"{base_name}_Sample_{sample_sec}s.mp4")
+            mp4_meta_args = build_ffmpeg_metadata_args(sample_meta_tag, include_subs=False, is_mp4=True)
             cmd_mp4 = [
                 "ffmpeg", "-hide_banner", "-y",
                 *http_args,
@@ -1017,6 +1032,7 @@ async def sample_command(client: Client, message: Message):
                 "-max_interleave_delta", "0",
                 "-avoid_negative_ts", "make_zero",
                 "-ignore_unknown",
+                *mp4_meta_args,
                 mp4_path,
             ]
             rc1, _, err1 = await _run_cmd(cmd_mp4, timeout=600)
@@ -1029,6 +1045,10 @@ async def sample_command(client: Client, message: Message):
                     pass
             fb_ext = src_ext if src_ext and src_ext.lower() in (".mkv", ".mp4", ".mov", ".webm") else ".mkv"
             mkv_path = os.path.join(out_dir, f"{base_name}_Sample_{sample_sec}s{fb_ext}")
+            mkv_meta_args = build_ffmpeg_metadata_args(
+                sample_meta_tag,
+                is_mp4=fb_ext.lower() in (".mp4", ".mov", ".m4v"),
+            )
             cmd_mkv = [
                 "ffmpeg", "-hide_banner", "-y",
                 *http_args,
@@ -1040,6 +1060,7 @@ async def sample_command(client: Client, message: Message):
                 "-max_interleave_delta", "0",
                 "-avoid_negative_ts", "make_zero",
                 "-ignore_unknown",
+                *mkv_meta_args,
                 mkv_path,
             ]
             rc2, _, err2 = await _run_cmd(cmd_mkv, timeout=600)
@@ -1458,26 +1479,24 @@ async def rename_command(client: Client, message: Message):
             out_name += in_ext
         out_path = os.path.join(out_dir, out_name)
 
-        uid = message.from_user.id
-        meta_on = await db.get_metadata_w(uid)
-        meta_tag = None
-        if meta_on:
-            meta_tag = await db.get_user_metadata(uid) or await db.get_custom_metadata() or f"Encoded By {BOT_HANDLE}"
+        uid = message.from_user.id if getattr(message, "from_user", None) else message.chat.id
+        meta_tag = await resolve_user_metadata(uid)
+        is_mp4_out = out_path.lower().endswith((".mp4", ".mov", ".m4v"))
 
         await status.edit_text(f"🏷 {bsc('REMUXING TO')} <code>{html.escape(out_name[:60])}</code>...")
         def_alang = await db.get_default_audio_lang(uid)
         ren_alang_args = build_default_audio_lang_args(in_path, def_alang, probed_langs=(await probe_audio_langs_async(in_path)) if def_alang else None)
-        cmd = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown", *ren_alang_args]
-        if meta_tag:
-            cmd += [
-                "-metadata", f"title={meta_tag}",
-                "-metadata:s:v", f"title={meta_tag}",
-                "-metadata:s:a", f"title={meta_tag}",
-                "-metadata:s:s", f"title={meta_tag}",
-            ]
+        ren_meta_args = build_ffmpeg_metadata_args(meta_tag, is_mp4=is_mp4_out)
+        cmd = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", "0:v:0?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown", *ren_alang_args, *ren_meta_args]
+        if is_mp4_out:
+            cmd += ["-movflags", "+faststart"]
         cmd.append(out_path)
 
         rc, _, err = await _run_cmd(cmd, timeout=900)
+        if (rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0) and is_mp4_out:
+            # Retry MP4 remux without incompatible bitmap subtitles so metadata still applies
+            cmd_nosub = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", "0:v:0?", "-map", "0:a?", "-sn", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown", "-movflags", "+faststart", *ren_alang_args, *build_ffmpeg_metadata_args(meta_tag, include_subs=False, is_mp4=True), out_path]
+            rc, _, err = await _run_cmd(cmd_nosub, timeout=900)
         if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
             # Pure file copy fallback for non-FFmpeg documents
             shutil.copy2(in_path, out_path)
@@ -1719,6 +1738,8 @@ async def _send_extracted_track_file(
         f"│ ▸ {sc('Mode')}: <code>100% Lossless Copy (Zero Encode)</code>\n"
         f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
     )
+    ext_thumb_uid = target_uid or (origin_msg.from_user.id if (origin_msg and getattr(origin_msg, "from_user", None)) else None)
+    custom_thumb, _ = await get_user_thumb_path(ext_thumb_uid)
     # Route >20 MB extracted tracks via User Session (cbgram + MTProto max speed) when configured
     if fsize > 20 * 1024 * 1024:
         user_client = await get_user_client()
@@ -1730,7 +1751,7 @@ async def _send_extracted_track_file(
                 out_path,
                 cap,
                 time.time(),
-                thumb=None,
+                thumb=custom_thumb,
                 as_doc=True,
                 parse_mode=enums.ParseMode.HTML,
             )
@@ -1738,11 +1759,11 @@ async def _send_extracted_track_file(
 
     if target_uid and status_msg.chat and status_msg.chat.id != target_uid:
         try:
-            await app.send_document(chat_id=target_uid, document=out_path, caption=cap)
+            await app.send_document(chat_id=target_uid, document=out_path, thumb=custom_thumb, caption=cap)
             return
         except Exception:
             pass
-    await status_msg.reply_document(document=out_path, caption=cap)
+    await status_msg.reply_document(document=out_path, thumb=custom_thumb, caption=cap)
 
 
 async def _extract_single_track_lossless(in_path: str, workdir: str, track: dict, tid: str) -> str:
@@ -3300,8 +3321,7 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
             cmd_mux += map_args + ["-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown"] + meta_args
             if meta_tag:
                 cmd_mux += [
-                    "-metadata", f"title={meta_tag}",
-                    "-metadata:s:v", f"title={meta_tag}",
+                    *build_ffmpeg_metadata_args(meta_tag, include_video=True, include_audio=True, include_subs=True),
                 ]
             cmd_mux.append(mux_out)
 
@@ -3651,6 +3671,8 @@ async def media_tools_collector(client: Client, message: Message):
                     if is_untagged_lang(st_l):
                         mux_base_alang_args += [f"-metadata:s:a:{base_ai}", f"language={mux_def_lang}"]
                     base_ai += 1
+        mux_meta_tag = await resolve_user_metadata(uid)
+        mux_meta_args = build_ffmpeg_metadata_args(mux_meta_tag, is_mp4=False)
         if mode == "sub":
             existing_subs = sum(1 for s in streams if s.get("codec_type") == "subtitle")
             await status.edit_text(f"💬 {bsc(f'SOFT-MUXING {lang.upper()} SUBTITLE (LOSSLESS)...')}")
@@ -3659,6 +3681,7 @@ async def media_tools_collector(client: Client, message: Message):
                 "-i", vid_path, "-i", trk_path,
                 "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "1:0",
                 "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown",
+                *mux_meta_args,
                 f"-metadata:s:s:{existing_subs}", f"language={lang}",
                 *mux_base_alang_args,
                 out_path,
@@ -3671,6 +3694,7 @@ async def media_tools_collector(client: Client, message: Message):
                 "-i", vid_path, "-i", trk_path,
                 "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "1:a:0",
                 "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown",
+                *mux_meta_args,
                 f"-metadata:s:a:{existing_aud}", f"language={lang}",
                 *mux_base_alang_args,
                 out_path,

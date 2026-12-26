@@ -19,6 +19,7 @@ from .database.access_db import db
 from .display_progress import TimeFormatter, humanbytes
 from .task_tracker import progress_buttons, render_live_progress_card, update_task
 from .ui_style import bsc, btn, sc
+from .user_media_prefs import build_ffmpeg_metadata_args, resolve_user_metadata
 
 _FIXED_ASPECT_SCALES = {
     "144": "scale=256:144",
@@ -358,18 +359,14 @@ async def encode(
             return c_args, has_aud
 
         copy_args, _has_copy_audio = _build_copy_args(include_subs=True)
-        meta_tail = []
-        if (not no_meta_flag) and await db.get_metadata_w(user_id):
-            meta_val = (
-                (await db.get_user_metadata(user_id))
-                or (await db.get_custom_metadata())
-                or f"{BOT_NAME} ({BOT_HANDLE})"
-            )
-            meta_tail = [
-                "-metadata", f"title={meta_val}",
-                "-metadata:s:v", f"title={meta_val}",
-                *([] if (isinstance(audio_map, dict) or not _has_copy_audio) else ["-metadata:s:a", f"title={meta_val}"]),
-            ]
+        copy_meta_val = await resolve_user_metadata(user_id, no_meta=no_meta_flag)
+        meta_tail = build_ffmpeg_metadata_args(
+            copy_meta_val,
+            include_video=True,
+            include_audio=(not isinstance(audio_map, dict) and _has_copy_audio),
+            include_subs=(not no_sub_flag),
+            is_mp4=output_filepath.lower().endswith((".mp4", ".mov", ".m4v")),
+        )
 
         async def _run_copy_once(c_args):
             cmd = [
@@ -480,14 +477,8 @@ async def encode(
     eff_crf = max(0, min(51, eff_crf))
 
     # Shared metadata / audio / subtitle lookups
-    meta_on = (not no_meta_flag) and (await db.get_metadata_w(user_id))
-    meta_val = None
-    if meta_on:
-        meta_val = (
-            (await db.get_user_metadata(user_id))
-            or (await db.get_custom_metadata())
-            or f"{BOT_NAME} ({BOT_HANDLE})"
-        )
+    meta_val = await resolve_user_metadata(user_id, no_meta=no_meta_flag)
+    meta_on = bool(meta_val)
     s_copy = False if no_sub_flag else (await db.get_subtitles(user_id))
     h = False if (is_compress or no_sub_flag or wr_only_source) else (await db.get_hardsub(user_id))
     subs_i = get_codec(filepath, channel="s:0")
@@ -598,11 +589,15 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
 
         # Metadata Watermark (ALONEKINGSTAR)
         if meta_on and meta_val:
-            args.extend([
-                "-metadata", f"title={meta_val}",
-                "-metadata:s:v", f"title={meta_val}",
-                *([] if isinstance(audio_map, dict) else ["-metadata:s:a", f"title={meta_val}"]),
-            ])
+            args.extend(
+                build_ffmpeg_metadata_args(
+                    meta_val,
+                    include_video=True,
+                    include_audio=(not isinstance(audio_map, dict)),
+                    include_subs=(not no_sub_flag),
+                    is_mp4=(eff_container in ("MP4", "MOV", "M4V")),
+                )
+            )
 
         # Subtitles (safely handle text vs bitmap subs across MKV/MP4/AVI)
         if no_sub_flag:
@@ -764,7 +759,7 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
 
 
 def get_thumbnail(in_filename, path, ttl):
-    out_filename = os.path.join(path, f"{time.time()}.jpg")
+    out_filename = os.path.join(path, f"{int(time.time())}_{secrets.token_hex(4)}.jpg")
     try:
         command = [
             "ffmpeg",
@@ -775,8 +770,12 @@ def get_thumbnail(in_filename, path, ttl):
             str(ttl),
             "-i",
             in_filename,
+            "-vf",
+            "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
             "-vframes",
             "1",
+            "-q:v",
+            "4",
             "-y",
             out_filename,
         ]
