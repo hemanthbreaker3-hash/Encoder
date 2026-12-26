@@ -717,31 +717,60 @@ async def sample_command(client: Client, message: Message):
         else:
             start_s = 0
 
+        from ..utils.encoding import _pick_primary_video_map
         base, ext = os.path.splitext(os.path.basename(in_path))
-        ext = ext or ".mkv"
-        out_path = os.path.join(out_dir, f"{base}_Sample_{sample_sec}s{ext}")
+        v_map = _pick_primary_video_map(in_path)
 
-        await status.edit_text(f"🎞 {bsc(f'EXTRACTING {sample_sec}S SAMPLE FROM {_fmt_ts(start_s)}...')}")
-        cmd = [
+        await status.edit_text(f"🎞 {bsc(f'EXTRACTING {sample_sec}S VIDEO SAMPLE FROM {_fmt_ts(start_s)}...')}")
+
+        # Tier 1: Lossless stream-copy into faststart MP4 for 100% native Telegram inline video playback
+        mp4_path = os.path.join(out_dir, f"{base}_Sample_{sample_sec}s.mp4")
+        cmd_mp4 = [
             "ffmpeg", "-hide_banner", "-y",
             "-ss", f"{start_s:.3f}",
             "-t", str(sample_sec),
             "-i", in_path,
-            "-map", "0:v", "-map", "0:a?", "-map", "0:s?",
+            "-map", v_map, "-map", "0:a?",
             "-c", "copy",
+            "-movflags", "+faststart",
             "-max_interleave_delta", "0",
             "-avoid_negative_ts", "make_zero",
             "-ignore_unknown",
-            out_path,
+            mp4_path,
         ]
-        rc, _, err = await _run_cmd(cmd, timeout=600)
-        if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-            raise RuntimeError(
-                "Lossless stream-copy sample failed (re-encoding is strictly disabled). "
-                + (err[-300:] if err else "")
-            )
+        rc, _, err = await _run_cmd(cmd_mp4, timeout=600)
+        if rc == 0 and os.path.isfile(mp4_path) and os.path.getsize(mp4_path) > 0:
+            out_path = mp4_path
+        else:
+            # Tier 2: Lossless MKV fallback (e.g. for Opus/Vorbis/FLAC audio tracks not muxable in MP4)
+            if os.path.isfile(mp4_path):
+                try:
+                    os.remove(mp4_path)
+                except OSError:
+                    pass
+            fallback_ext = ext if ext and ext.lower() in (".mkv", ".mp4", ".mov", ".webm") else ".mkv"
+            out_path = os.path.join(out_dir, f"{base}_Sample_{sample_sec}s{fallback_ext}")
+            cmd_mkv = [
+                "ffmpeg", "-hide_banner", "-y",
+                "-ss", f"{start_s:.3f}",
+                "-t", str(sample_sec),
+                "-i", in_path,
+                "-map", v_map, "-map", "0:a?", "-map", "0:s?",
+                "-c", "copy",
+                "-max_interleave_delta", "0",
+                "-avoid_negative_ts", "make_zero",
+                "-ignore_unknown",
+                out_path,
+            ]
+            rc, _, err = await _run_cmd(cmd_mkv, timeout=600)
+            if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+                raise RuntimeError(
+                    "Lossless stream-copy sample failed (re-encoding is strictly disabled). "
+                    + (err[-300:] if err else "")
+                )
 
-        await upload_to_tg(out_path, message, status)
+        # Strictly upload /sample as playable Telegram Video Media (NEVER Document/File)
+        await upload_to_tg(out_path, message, status, force_video=True)
         await _finish_upload_status(status, message, os.path.basename(out_path))
     except Exception as e:
         LOGGER.error(f"Sample error: {e}")

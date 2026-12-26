@@ -704,8 +704,17 @@ async def panel_callbacks(client, cb: CallbackQuery):
         elif action == "logs":
             log_path = "VideoEncoder/utils/extras/logs.txt"
             if os.path.isfile(log_path):
-                await cb.answer("📜 Sending log file...")
-                await cb.message.reply_document(log_path, caption=f"<b>📜 {BOT_NAME} — Bot Logs</b>")
+                from .. import memory_file
+                from ..utils.log_sanitizer import sanitize_log_text
+                await cb.answer("📜 Sending sanitized log file to your DM...")
+                with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                    safe_logs = sanitize_log_text(lf.read())
+                doc = memory_file(name="ALONEKINGSTAR_logs.txt", contents=safe_logs, bytes=True)
+                await client.send_document(
+                    chat_id=cb.from_user.id,
+                    document=doc,
+                    caption=f"<b>📜 {BOT_NAME} — Bot Logs (🔒 Sanitized)</b>",
+                )
             else:
                 await cb.answer("Log file not found yet.", show_alert=True)
 

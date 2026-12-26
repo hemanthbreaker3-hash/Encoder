@@ -103,9 +103,17 @@ async def logsup(client, message):
     if not os.path.isfile(file):
         await message.reply(f"ℹ️ {bsc('LOG FILE NOT FOUND YET.')}")
         return
-    caption = f"📜 {bsc(f'{BOT_NAME} • BOT LOGS')}"
+    from .. import memory_file
+    from ..utils.log_sanitizer import sanitize_log_text
+    with open(file, "r", encoding="utf-8", errors="replace") as lf:
+        safe_logs = sanitize_log_text(lf.read())
+    doc = memory_file(name="ALONEKINGSTAR_logs.txt", contents=safe_logs, bytes=True)
+    caption = f"📜 {bsc(f'{BOT_NAME} • BOT LOGS')} (🔒 {sc('Sanitized')})"
+    target_uid = message.from_user.id if message.from_user else message.chat.id
     try:
-        await message.reply_document(file, caption=caption)
+        await client.send_document(chat_id=target_uid, document=doc, caption=caption)
+        if message.chat.id != target_uid:
+            await message.reply(f"🔒 {bsc('SANITIZED LOGS SENT TO YOUR DM!')}")
     except MessageIdInvalid:
         await message.reply(f"⚠️ {bsc('UPLOAD CANCELLED!')}")
     except Exception as e:

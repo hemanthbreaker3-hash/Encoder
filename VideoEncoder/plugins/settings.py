@@ -25,13 +25,8 @@ _USET_TIMEOUT = 120
 
 
 async def _is_backup_admin(uid: int) -> bool:
-    if uid in owner or uid in sudo_users:
-        return True
-    try:
-        db_sudo = [x for x in (await db.get_sudo() or "").replace(",", " ").split() if x.strip()]
-        return str(uid) in db_sudo
-    except Exception:
-        return False
+    """Only bot OWNER can export/import global panel preferences (never credentials)."""
+    return uid in owner
 
 
 @app.on_message(filters.command("reset"))
@@ -145,19 +140,33 @@ async def user_settings_callbacks(client: Client, cb: CallbackQuery):
                 if is_admin and payload.get("panel_config")
                 else ""
             )
-            await cb.message.reply_document(
-                document=doc_file,
-                caption=(
-                    f"╭── {bsc(f'✦ {BOT_NAME} • FULL SETTINGS BACKUP ✦')}\n"
-                    f"│ ▸ {sc('File')}: <code>{fname}</code>\n"
-                    f"│ ▸ {sc('Settings')}: <code>{len(payload['settings'])}/{len(db.BACKUP_FIELDS)}</code> ({sc('All Exported')})\n"
-                    f"│ ▸ {sc('Thumbnail')}: <code>{thumb_status}</code>\n"
-                    f"│ ▸ {sc('Caption Font')}: <code>{cap_bold_lbl}</code>\n"
-                    f"{panel_line}"
-                    f"│ ▸ {sc('Restore')}: {sc('Open')} <code>/settings</code> → <b>{sc('Import Settings')}</b>\n"
-                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
-                ),
+            backup_caption = (
+                f"╭── {bsc(f'✦ {BOT_NAME} • SECURE SETTINGS BACKUP ✦')}\n"
+                f"│ ▸ {sc('File')}: <code>{fname}</code>\n"
+                f"│ ▸ {sc('Settings')}: <code>{len(payload['settings'])}/{len(db.BACKUP_FIELDS)}</code> ({sc('All Exported')})\n"
+                f"│ ▸ {sc('Thumbnail')}: <code>{thumb_status}</code>\n"
+                f"│ ▸ {sc('Caption Font')}: <code>{cap_bold_lbl}</code>\n"
+                f"{panel_line}"
+                f"│ ▸ {sc('Security')}: <code>🔒 Credentials Excluded (100% Safe)</code>\n"
+                f"│ ▸ {sc('Restore')}: {sc('Open')} <code>/settings</code> → <b>{sc('Import Settings')}</b>\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
             )
+            # Security: ALWAYS deliver backup files strictly to the user's Private DM (never post in groups)
+            try:
+                await client.send_document(
+                    chat_id=uid,
+                    document=doc_file,
+                    caption=backup_caption,
+                )
+                if cb.message.chat.id != uid:
+                    await cb.message.reply_text(
+                        f"🔒 {bsc('SECURE BACKUP SENT TO YOUR DM!')} ({sc('Credentials excluded')})"
+                    )
+            except Exception:
+                await cb.message.reply_text(
+                    f"🔒 {bsc('FOR YOUR SECURITY, BACKUPS ARE SENT TO PRIVATE DM ONLY.')}\n"
+                    f"▸ {sc('Please start the bot in DM first, then tap Backup Settings again.')}"
+                )
 
         elif action == "view_thumb":
             thumb_id = await db.get_thumbnail(uid)
@@ -313,6 +322,9 @@ async def user_settings_input_listener(client: Client, message: Message):
         elif action == "import":
             if not message.document:
                 await message.reply_text(f"❌ {bsc('PLEASE UPLOAD A .JSON SETTINGS BACKUP FILE.')}")
+                return
+            if (message.document.file_size or 0) > 5 * 1024 * 1024:
+                await message.reply_text(f"❌ {bsc('BACKUP FILE TOO LARGE (MAX 5 MB).')}")
                 return
             os.makedirs(download_dir, exist_ok=True)
             tmp_path = await client.download_media(

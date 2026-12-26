@@ -189,7 +189,7 @@ class Database:
 
     async def get_bitrate(self, id):
         user = await self._get_user(id)
-        return user.get("bitrate", "source")
+        return str(user.get("bitrate", "source"))
 
     # Reframe
     async def set_reframe(self, id, reframe):
@@ -527,6 +527,40 @@ class Database:
                 return False
         return bool(default)
 
+    SENSITIVE_REDACTED_KEYS = frozenset({
+        "session_string",
+        "user_session",
+        "session",
+        "bot_token",
+        "api_id",
+        "api_hash",
+        "database_url",
+        "mongo_uri",
+        "mongodb_uri",
+        "password",
+        "passwd",
+        "secret",
+        "access_token",
+        "refresh_token",
+        "token",
+        "cookies",
+        "cookie",
+        "credentials",
+        "auth_key",
+    })
+
+    @classmethod
+    def _strip_sensitive_keys(cls, obj):
+        if isinstance(obj, dict):
+            return {
+                k: cls._strip_sensitive_keys(v)
+                for k, v in obj.items()
+                if str(k).lower() not in cls.SENSITIVE_REDACTED_KEYS
+            }
+        if isinstance(obj, list):
+            return [cls._strip_sensitive_keys(item) for item in obj]
+        return obj
+
     async def export_user_settings(
         self,
         id,
@@ -565,7 +599,13 @@ class Database:
             ),
         }
 
+        backup["security"] = {
+            "credentials_excluded": True,
+            "redacted": ["session_string", "bot_token", "api_id", "api_hash", "database_url", "tokens"],
+        }
+
         if include_panel:
+            # Strictly non-secret panel preferences only (NEVER export session_string or credentials)
             backup["panel_config"] = {
                 "log_channel": await self.get_log_channel(),
                 "dump_channels": await self.get_channels_list(),
@@ -575,10 +615,9 @@ class Database:
                 "custom_watermark": await self.get_custom_watermark(),
                 "auth_chats": await self.get_chat(),
                 "sudo_users": await self.get_sudo(),
-                "session_string": await self.get_session_string(),
             }
 
-        return backup
+        return self._strip_sensitive_keys(backup)
 
     async def import_user_settings(
         self,
@@ -672,9 +711,7 @@ class Database:
             if "sudo_users" in raw_panel:
                 await self.set_sudo(str(raw_panel["sudo_users"] or ""))
                 panel_restored += 1
-            if "session_string" in raw_panel:
-                await self.set_session_string(raw_panel["session_string"])
-                panel_restored += 1
+            # Security: NEVER import session_string or credentials from backup files
 
         return {
             "restored_count": len(updates),
@@ -686,57 +723,57 @@ class Database:
 
     # Dedicated Compress (-cm / /cm) Settings
     async def set_cm_hevc(self, id, cm_hevc):
-        await self.col.update_one({"id": int(id)}, {"$set": {"cm_hevc": bool(cm_hevc)}})
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_hevc": bool(cm_hevc)}}, upsert=True)
 
     async def get_cm_hevc(self, id):
         user = await self._get_user(id)
-        return user.get("cm_hevc", True)
+        return bool(user.get("cm_hevc", True))
 
     async def set_cm_crf(self, id, cm_crf):
-        await self.col.update_one({"id": int(id)}, {"$set": {"cm_crf": int(cm_crf)}})
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_crf": int(cm_crf)}}, upsert=True)
 
     async def get_cm_crf(self, id):
         user = await self._get_user(id)
         return int(user.get("cm_crf", 28))
 
     async def set_cm_preset(self, id, cm_preset):
-        await self.col.update_one({"id": int(id)}, {"$set": {"cm_preset": cm_preset}})
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_preset": cm_preset}}, upsert=True)
 
     async def get_cm_preset(self, id):
         user = await self._get_user(id)
         return user.get("cm_preset", "vf")
 
     async def set_cm_resolution(self, id, cm_resolution):
-        await self.col.update_one({"id": int(id)}, {"$set": {"cm_resolution": cm_resolution}})
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_resolution": cm_resolution}}, upsert=True)
 
     async def get_cm_resolution(self, id):
         user = await self._get_user(id)
         return user.get("cm_resolution", "OG")
 
     async def set_cm_bits(self, id, cm_bits):
-        await self.col.update_one({"id": int(id)}, {"$set": {"cm_bits": bool(cm_bits)}})
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_bits": bool(cm_bits)}}, upsert=True)
 
     async def get_cm_bits(self, id):
         user = await self._get_user(id)
-        return user.get("cm_bits", False)
+        return bool(user.get("cm_bits", False))
 
     async def set_cm_extensions(self, id, cm_extensions):
-        await self.col.update_one({"id": int(id)}, {"$set": {"cm_extensions": cm_extensions}})
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_extensions": cm_extensions}}, upsert=True)
 
     async def get_cm_extensions(self, id):
         user = await self._get_user(id)
         return user.get("cm_extensions", "MKV")
 
     async def set_cm_audio(self, id, cm_audio):
-        await self.col.update_one({"id": int(id)}, {"$set": {"cm_audio": cm_audio}})
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_audio": cm_audio}}, upsert=True)
 
     async def get_cm_audio(self, id):
         user = await self._get_user(id)
         return user.get("cm_audio", "aac")
 
     async def set_cm_bitrate(self, id, cm_bitrate):
-        await self.col.update_one({"id": int(id)}, {"$set": {"cm_bitrate": cm_bitrate}})
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_bitrate": cm_bitrate}}, upsert=True)
 
     async def get_cm_bitrate(self, id):
         user = await self._get_user(id)
-        return user.get("cm_bitrate", "128")
+        return str(user.get("cm_bitrate", "128"))

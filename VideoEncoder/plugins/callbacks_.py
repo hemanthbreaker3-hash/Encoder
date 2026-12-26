@@ -20,6 +20,11 @@ from .start import showw_status
 @app.on_callback_query(~filters.regex("^(status|set_thumb|del_thumb|panel:|uset:|mytask:|mtool:)"))
 async def callback_handlers(bot: Client, cb: CallbackQuery):
     try:
+        if cb.from_user and cb.data and (
+            cb.data.startswith("trigger")
+            or cb.data in ("OpenSettings", "VideoSettings", "CompressSettings", "AudioSettings", "ExtraSettings")
+        ):
+            await db.add_user(cb.from_user.id)
         # Close Button
         if cb.data == "closeMeh":
             await cb.answer()
@@ -195,11 +200,12 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
 
         # Resolution
         elif cb.data == "triggerResolution":
-            r = await db.get_resolution(cb.from_user.id)
-            cycle = {"OG": "1080", "1080": "720", "720": "576", "576": "480"}
+            r = str(await db.get_resolution(cb.from_user.id) or "OG").strip()
+            r = "OG" if r.upper() == "OG" else r.rstrip("pP")
+            cycle = {"OG": "1080", "1080": "720", "720": "576", "576": "480", "480": "360"}
             nxt = cycle.get(r, "OG")
             await db.set_resolution(cb.from_user.id, resolution=nxt)
-            await cb.answer(f"Resolution: {'Source' if nxt == 'OG' else nxt + 'p'}")
+            await cb.answer(f"Encode Quality: {'Source' if nxt == 'OG' else nxt + 'p'}")
             await VideoSettings(cb.message, user_id=cb.from_user.id)
 
         # Video Bits
@@ -309,43 +315,49 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
 
         elif cb.data == "triggerCmPreset":
             pre = await db.get_cm_preset(cb.from_user.id)
-            nxt = {"uf": "sf", "sf": "vf", "vf": "ft", "ft": "md", "md": "sl", "sl": "uf"}.get(pre, "vf")
+            pre = {"ft": "f", "md": "m", "sl": "s"}.get(pre, pre)
+            nxt = {"uf": "sf", "sf": "vf", "vf": "f", "f": "m", "m": "s", "s": "uf"}.get(pre, "vf")
+            lbl = {"uf": "UltraFast", "sf": "SuperFast", "vf": "VeryFast", "f": "Fast", "m": "Medium", "s": "Slow"}[nxt]
             await db.set_cm_preset(cb.from_user.id, cm_preset=nxt)
-            await cb.answer(f"Compress preset set to {nxt}")
+            await cb.answer(f"Compress preset: {lbl}")
             await CompressSettings(cb.message, user_id=cb.from_user.id)
 
         elif cb.data == "triggerCmResolution":
-            res = await db.get_cm_resolution(cb.from_user.id)
+            res = str(await db.get_cm_resolution(cb.from_user.id) or "OG").strip()
+            res = "OG" if res.upper() == "OG" else res.rstrip("pP")
             nxt = {
-                "OG": "1080p",
-                "1080p": "720p",
-                "720p": "480p",
-                "480p": "360p",
-                "360p": "OG",
+                "OG": "1080",
+                "1080": "720",
+                "720": "576",
+                "576": "480",
+                "480": "360",
+                "360": "OG",
             }.get(res, "OG")
             await db.set_cm_resolution(cb.from_user.id, cm_resolution=nxt)
-            await cb.answer(f"Compress quality set to {nxt}")
+            await cb.answer(f"Compress quality: {'Source' if nxt == 'OG' else nxt + 'p'}")
             await CompressSettings(cb.message, user_id=cb.from_user.id)
 
         elif cb.data == "triggerCmExtensions":
             ex = await db.get_cm_extensions(cb.from_user.id)
             nxt = {"MKV": "MP4", "MP4": "MKV"}.get(ex, "MKV")
             await db.set_cm_extensions(cb.from_user.id, cm_extensions=nxt)
-            await cb.answer(f"Compress format set to {nxt}")
+            await cb.answer(f"Compress format: {nxt}")
             await CompressSettings(cb.message, user_id=cb.from_user.id)
 
         elif cb.data == "triggerCmAudio":
             aud = await db.get_cm_audio(cb.from_user.id)
-            nxt = {"aac": "libopus", "libopus": "copy", "copy": "aac"}.get(aud, "aac")
+            aud = "opus" if aud == "libopus" else aud
+            nxt = {"aac": "opus", "opus": "copy", "copy": "aac"}.get(aud, "aac")
+            lbl = {"aac": "AAC", "opus": "OPUS", "copy": "Source"}[nxt]
             await db.set_cm_audio(cb.from_user.id, cm_audio=nxt)
-            await cb.answer(f"Compress audio set to {nxt}")
+            await cb.answer(f"Compress audio: {lbl}")
             await CompressSettings(cb.message, user_id=cb.from_user.id)
 
         elif cb.data == "triggerCmBitrate":
-            br = await db.get_cm_bitrate(cb.from_user.id)
-            nxt = {"64": "96", "96": "128", "128": "160", "160": "192", "192": "64"}.get(str(br), "128")
+            br = str(await db.get_cm_bitrate(cb.from_user.id) or "128")
+            nxt = {"64": "96", "96": "128", "128": "160", "160": "192", "192": "source", "source": "64"}.get(br, "128")
             await db.set_cm_bitrate(cb.from_user.id, cm_bitrate=nxt)
-            await cb.answer(f"Compress audio bitrate set to {nxt} kbps")
+            await cb.answer(f"Compress bitrate: {'Source' if nxt == 'source' else nxt + 'k'}")
             await CompressSettings(cb.message, user_id=cb.from_user.id)
 
         # Audio Selector Callbacks

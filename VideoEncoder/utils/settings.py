@@ -29,14 +29,19 @@ async def _collect_user_summary(user_id: int) -> dict:
         "sf": "SuperFast",
         "vf": "VeryFast",
         "f": "Fast",
+        "ft": "Fast",
         "m": "Medium",
+        "md": "Medium",
         "s": "Slow",
+        "sl": "Slow",
     }
     preset = p_map.get(await db.get_preset(user_id), "SuperFast")
-    crf = await db.get_crf(user_id)
+    crf = int(await db.get_crf(user_id) or 22)
 
-    r_map = {"OG": "Source", "1080": "1080p", "720": "720p", "576": "576p", "480": "480p"}
-    resolution = r_map.get(await db.get_resolution(user_id), "Source")
+    r_map = {"OG": "Source", "1080": "1080p", "720": "720p", "576": "576p", "480": "480p", "360": "360p"}
+    raw_res = str(await db.get_resolution(user_id) or "OG").strip()
+    norm_res = "OG" if raw_res.upper() == "OG" else raw_res.rstrip("pP")
+    resolution = r_map.get(norm_res, "Source")
 
     rf_map = {"4": "4", "8": "8", "16": "16", "pass": "Pass"}
     reframe = rf_map.get(await db.get_reframe(user_id), "Pass")
@@ -48,11 +53,11 @@ async def _collect_user_summary(user_id: int) -> dict:
     aspect = "16:9" if (await db.get_aspect(user_id)) is True else "Source"
     cabac = (await db.get_cabac(user_id)) is True
 
-    a_map = {"dd": "AC3", "aac": "AAC", "opus": "OPUS", "vorbis": "VORBIS", "alac": "ALAC", "copy": "Source"}
+    a_map = {"dd": "AC3", "aac": "AAC", "opus": "OPUS", "libopus": "OPUS", "vorbis": "VORBIS", "alac": "ALAC", "copy": "Source"}
     audio = a_map.get(await db.get_audio(user_id), "Source")
 
-    bit = await db.get_bitrate(user_id)
-    bitrate = f"{bit}k" if bit in ("400", "320", "256", "224", "192", "160", "128") else "Source"
+    bit = str(await db.get_bitrate(user_id) or "source")
+    bitrate = f"{bit}k" if bit in ("400", "320", "256", "224", "192", "160", "128", "96", "64") else "Source"
 
     sr_map = {"44.1K": "44.1kHz", "48K": "48kHz", "source": "Source"}
     sample = sr_map.get(await db.get_samplerate(user_id), "Source")
@@ -116,16 +121,19 @@ async def _collect_user_summary(user_id: int) -> dict:
         "cm_codec": "H.265 (HEVC)" if (await db.get_cm_hevc(user_id)) is True else "H.264 (AVC)",
         "cm_codec_short": "H.265" if (await db.get_cm_hevc(user_id)) is True else "H.264",
         "cm_bits": "10-bit" if (await db.get_cm_bits(user_id)) is True else "8-bit",
-        "cm_crf": await db.get_cm_crf(user_id),
+        "cm_crf": int(await db.get_cm_crf(user_id) or 28),
         "cm_preset": p_map.get(await db.get_cm_preset(user_id), "VeryFast"),
-        "cm_resolution": {"OG": "Source", "1080": "1080p", "720": "720p", "576": "576p", "480": "480p", "360": "360p"}.get(
-            await db.get_cm_resolution(user_id), "Source"
+        "cm_resolution": r_map.get(
+            "OG"
+            if str(await db.get_cm_resolution(user_id) or "OG").strip().upper() == "OG"
+            else str(await db.get_cm_resolution(user_id)).strip().rstrip("pP"),
+            "Source",
         ),
         "cm_extensions": (await db.get_cm_extensions(user_id)) or "MKV",
         "cm_audio": a_map.get(await db.get_cm_audio(user_id), "AAC"),
         "cm_bitrate": (
-            f"{await db.get_cm_bitrate(user_id)}k"
-            if (await db.get_cm_bitrate(user_id)) in ("192", "160", "128", "96", "64")
+            f"{str(await db.get_cm_bitrate(user_id))}k"
+            if str(await db.get_cm_bitrate(user_id)) in ("192", "160", "128", "96", "64")
             else "Source"
         ),
     }
@@ -529,26 +537,27 @@ async def CompressSettings(event: Message, user_id: int):
         )
         await event.edit(
             text=text,
+            disable_web_page_preview=True,
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
-                        btn(f"Codec: {s['cm_codec_short']}", callback_data="triggerCmHevc", style="primary"),
-                        btn(f"Bits: {s['cm_bits']}", callback_data="triggerCmBits"),
+                        btn(f"🎞 Codec: {s['cm_codec_short']}", callback_data="triggerCmHevc", style="primary"),
+                        btn(f"🎨 Bits: {s['cm_bits']}", callback_data="triggerCmBits"),
                     ],
                     [
-                        btn(f"CRF: {s['cm_crf']}", callback_data="triggerCmCRF", style="success"),
-                        btn(f"Preset: {s['cm_preset']}", callback_data="triggerCmPreset"),
+                        btn(f"🎚 CRF: {s['cm_crf']}", callback_data="triggerCmCRF", style="success"),
+                        btn(f"⚡ Preset: {s['cm_preset']}", callback_data="triggerCmPreset"),
                     ],
                     [
-                        btn(f"Quality: {s['cm_resolution']}", callback_data="triggerCmResolution"),
-                        btn(f"Format: {s['cm_extensions']}", callback_data="triggerCmExtensions"),
+                        btn(f"📺 Quality: {s['cm_resolution']}", callback_data="triggerCmResolution"),
+                        btn(f"📦 Format: {s['cm_extensions']}", callback_data="triggerCmExtensions"),
                     ],
                     [
-                        btn(f"Audio: {s['cm_audio']}", callback_data="triggerCmAudio"),
-                        btn(f"Bitrate: {s['cm_bitrate']}", callback_data="triggerCmBitrate"),
+                        btn(f"🎵 Audio: {s['cm_audio']}", callback_data="triggerCmAudio"),
+                        btn(f"🔊 Bitrate: {s['cm_bitrate']}", callback_data="triggerCmBitrate"),
                     ],
                     [
-                        btn("🔙 Back", callback_data="OpenSettings"),
+                        btn("⬅️ Back", callback_data="OpenSettings"),
                         btn("✖️ Close", callback_data="closeMeh", style="danger"),
                     ],
                 ]
