@@ -28,6 +28,7 @@ from ..utils.display_progress import (
     progress_for_pyrogram,
 )
 from ..utils.encoding import encode as run_encode, get_duration, get_last_encode_error
+from ..utils.direct_link_generator import direct_link_generator
 from ..utils.helper import check_chat, handle_url
 from ..utils.languages import _lookup_lang
 from ..utils.task_tracker import clear_task, progress_buttons, render_live_progress_card, start_task, update_task
@@ -201,11 +202,61 @@ def _media_display_name(media_msg: Message) -> str:
     return f"media_{media_msg.id}.mkv"
 
 
+_ANY_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def _extract_source_and_args(message: Message) -> tuple:
+    """
+    Universal media source resolver for all media tools.
+    Returns (media_msg, url_arg, remaining_args_str).
+    Supports:
+      - Replied Telegram video/document/audio/animation
+      - Attached Telegram video/document/audio/animation with caption command
+      - Direct HTTP/HTTPS URL inside command text/caption
+      - Replied text/caption message containing an HTTP/HTTPS URL
+    """
+    media_msg = _get_media_msg(message)
+    raw = (message.text or message.caption or "").strip()
+    parts = raw.split(None, 1)
+    arg_str = parts[1].strip() if len(parts) > 1 else ""
+
+    url_arg = None
+    m = _ANY_URL_RE.search(arg_str)
+    if m:
+        url_arg = m.group(0).rstrip(".,;)\]>")
+        arg_str = (arg_str[: m.start()] + " " + arg_str[m.end() :]).strip()
+        arg_str = re.sub(r"\s+", " ", arg_str).strip()
+
+    if not media_msg and not url_arg and message.reply_to_message:
+        r_txt = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+        rm = _ANY_URL_RE.search(r_txt)
+        if rm:
+            url_arg = rm.group(0).rstrip(".,;)\]>")
+
+    return media_msg, url_arg, arg_str
+
+
 async def _download_replied_media(client: Client, media_msg: Message, status_msg: Message, workdir: str) -> str:
     os.makedirs(workdir, exist_ok=True)
     fname = _sanitize_filename(_media_display_name(media_msg), f"media_{media_msg.id}.mkv")
     dest = os.path.join(workdir, fname)
     c_time = time.time()
+    try:
+        uc = await get_user_client()
+        if uc is not None and getattr(media_msg, "chat", None) and getattr(media_msg, "id", None):
+            u_msg = await uc.get_messages(media_msg.chat.id, media_msg.id)
+            if u_msg and (u_msg.video or u_msg.document or u_msg.audio or u_msg.animation):
+                u_path = await uc.download_media(
+                    u_msg,
+                    file_name=dest,
+                    progress=progress_for_pyrogram,
+                    progress_args=(f"📥 Downloading {fname} (User Session)", status_msg, c_time),
+                )
+                if u_path and os.path.isfile(u_path):
+                    return u_path
+    except Exception as u_err:
+        LOGGER.warning(f"Media tool User Session download fallback to bot client: {u_err}")
+
     path = await client.download_media(
         media_msg,
         file_name=dest,
@@ -215,6 +266,45 @@ async def _download_replied_media(client: Client, media_msg: Message, status_msg
     if not path or not os.path.isfile(path):
         raise RuntimeError("Failed to download media from Telegram.")
     return path
+
+
+async def _download_media_source(
+    client: Client,
+    media_msg: Message | None,
+    url_arg: str | None,
+    status_msg: Message,
+    workdir: str,
+) -> str:
+    """Download either a direct URL (GDrive / direct_link_generator / aria2c) or a Telegram media/file."""
+    os.makedirs(workdir, exist_ok=True)
+    if url_arg:
+        url = url_arg.strip()
+        if "drive.google.com" in url:
+            from ..utils.uploads.drive import _get_file_id
+            from ..utils.uploads.drive.download import Downloader
+
+            file_id = _get_file_id(url)
+            dl_drive = Downloader()
+            gname = _sanitize_filename(dl_drive.name(file_id) or f"gdrive_{int(time.time())}.mkv")
+            await dl_drive.handle_drive(status_msg, url, gname, False)
+            gpath = os.path.join(download_dir, gname)
+            if os.path.isfile(gpath):
+                dest = os.path.join(workdir, gname)
+                shutil.move(gpath, dest)
+                return dest
+            raise RuntimeError("Google Drive download failed.")
+        try:
+            resolved = direct_link_generator(url)
+            if resolved:
+                url = resolved
+        except Exception:
+            pass
+        dl_subdir = os.path.join(workdir, f"url_{int(time.time() * 1000)}")
+        return await handle_url(url, dl_subdir, status_msg, auto_name=True)
+
+    if media_msg:
+        return await _download_replied_media(client, media_msg, status_msg, workdir)
+    raise RuntimeError("No Telegram media/file or download link found.")
 
 
 def _format_mediainfo_card(probe: dict, display_name: str) -> tuple[str, str]:
@@ -330,9 +420,7 @@ async def mediainfo_command(client: Client, message: Message):
     await AddUserToDatabase(client, message)
     _cleanup_expired_sessions()
 
-    parts = (message.text or "").split(maxsplit=1)
-    url_arg = parts[1].strip() if len(parts) > 1 and parts[1].strip().startswith(("http://", "https://")) else None
-    media_msg = _get_media_msg(message)
+    media_msg, url_arg, _ = _extract_source_and_args(message)
 
     if not url_arg and not media_msg:
         await message.reply_text(
@@ -347,13 +435,24 @@ async def mediainfo_command(client: Client, message: Message):
     workdir = os.path.join(download_dir, f"mi_{message.from_user.id}_{int(time.time())}")
     try:
         if url_arg:
-            target = url_arg
-            display_name = url_arg.split("/")[-1].split("?")[0] or "Direct URL"
+            probe_url = url_arg
+            try:
+                resolved = direct_link_generator(url_arg)
+                if resolved:
+                    probe_url = resolved
+            except Exception:
+                pass
+            display_name = probe_url.split("/")[-1].split("?")[0] or "Direct URL"
+            try:
+                probe = await _probe_media(probe_url)
+            except Exception:
+                target = await _download_media_source(client, None, url_arg, status, workdir)
+                display_name = os.path.basename(target)
+                probe = await _probe_media(target)
         else:
-            target = await _download_replied_media(client, media_msg, status, workdir)
+            target = await _download_media_source(client, media_msg, None, status, workdir)
             display_name = os.path.basename(target)
-
-        probe = await _probe_media(target)
+            probe = await _probe_media(target)
         card_html, full_txt = _format_mediainfo_card(probe, display_name)
 
         token = secrets.token_hex(6)
@@ -387,16 +486,14 @@ async def trim_command(client: Client, message: Message):
         return
     await AddUserToDatabase(client, message)
 
-    media_msg = _get_media_msg(message)
-    raw_args = (message.text or "").split(maxsplit=1)
-    arg_str = raw_args[1].strip() if len(raw_args) > 1 else ""
+    media_msg, url_arg, arg_str = _extract_source_and_args(message)
 
-    if not media_msg or not arg_str:
+    if (not media_msg and not url_arg) or not arg_str:
         await message.reply_text(
             f"╭── {bsc('✂️ LOSSLESS VIDEO TRIMMER')}\n"
-            f"│ {sc('Reply to any video with start & end timestamps:')}\n"
+            f"│ {sc('Reply to any video/file or pass a direct link with start & end times:')}\n"
             f"│ ▸ <code>/trim 00:01:20 00:03:45</code>\n"
-            f"│ ▸ <code>/trim 1:20-3:45 -n Clip.mkv</code>\n"
+            f"│ ▸ <code>/trim https://link/video.mkv 1:20-3:45 -n Clip.mkv</code>\n"
             f"│ ▸ {sc('Zero re-encoding • Preserves all audio & subtitle tracks')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
@@ -432,7 +529,7 @@ async def trim_command(client: Client, message: Message):
     out_dir = os.path.join(encode_dir, f"trim_{message.from_user.id}_{int(time.time())}")
     try:
         os.makedirs(out_dir, exist_ok=True)
-        in_path = await _download_replied_media(client, media_msg, status, workdir)
+        in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
         base, ext = os.path.splitext(os.path.basename(in_path))
         ext = ext or ".mkv"
         out_name = _sanitize_filename(custom_name, f"{base}_trim{ext}") if custom_name else f"{base}_trim{ext}"
@@ -476,30 +573,30 @@ async def sample_command(client: Client, message: Message):
         return
     await AddUserToDatabase(client, message)
 
-    media_msg = _get_media_msg(message)
-    if not media_msg:
+    media_msg, url_arg, arg_str = _extract_source_and_args(message)
+    if not media_msg and not url_arg:
         await message.reply_text(
             f"╭── {bsc('🎞 VIDEO SAMPLE GENERATOR')}\n"
-            f"│ {sc('Reply to any video with:')}\n"
+            f"│ {sc('Reply to any video/file or pass a direct link:')}\n"
             f"│ ▸ <code>/sample</code> — {sc('30s preview clip (auto-skips intro)')}\n"
             f"│ ▸ <code>/sample 45</code> — {sc('Custom duration (5–180s)')}\n"
-            f"│ ▸ <code>/sample 30 00:05:00</code> — {sc('Custom duration + start time')}\n"
+            f"│ ▸ <code>/sample https://link/video.mkv 30 00:05:00</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
 
-    parts = (message.text or "").split()
+    parts = arg_str.split()
     sample_sec = 30
     custom_start = None
-    if len(parts) >= 2:
+    if len(parts) >= 1:
         try:
-            sample_sec = max(5, min(180, int(float(parts[1]))))
+            sample_sec = max(5, min(180, int(float(parts[0]))))
         except ValueError:
             await message.reply_text(f"❌ {bsc('INVALID DURATION')}: <code>/sample 30</code>")
             return
-    if len(parts) >= 3:
+    if len(parts) >= 2:
         try:
-            custom_start = _parse_timestamp(parts[2])
+            custom_start = _parse_timestamp(parts[1])
         except ValueError as e:
             await message.reply_text(f"❌ {bsc('INVALID START TIME')}: <code>{html.escape(str(e))}</code>")
             return
@@ -509,7 +606,7 @@ async def sample_command(client: Client, message: Message):
     out_dir = os.path.join(encode_dir, f"sample_{message.from_user.id}_{int(time.time())}")
     try:
         os.makedirs(out_dir, exist_ok=True)
-        in_path = await _download_replied_media(client, media_msg, status, workdir)
+        in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
         total_dur = get_duration(in_path) or 0
 
         if custom_start is not None:
@@ -562,23 +659,23 @@ async def screenshots_command(client: Client, message: Message):
         return
     await AddUserToDatabase(client, message)
 
-    media_msg = _get_media_msg(message)
-    if not media_msg:
+    media_msg, url_arg, arg_str = _extract_source_and_args(message)
+    if not media_msg and not url_arg:
         await message.reply_text(
             f"╭── {bsc('📸 VIDEO SCREENSHOTS & CONTACT SHEET')}\n"
-            f"│ {sc('Reply to any video with:')}\n"
+            f"│ {sc('Reply to any video/file or pass a direct link:')}\n"
             f"│ ▸ <code>/ss</code> — {sc('6 evenly-spaced HD screenshots (album)')}\n"
             f"│ ▸ <code>/ss 8</code> — {sc('Custom count (2–10 screenshots)')}\n"
-            f"│ ▸ <code>/ss grid</code> — {sc('3x3 tiled contact-sheet collage')}\n"
+            f"│ ▸ <code>/ss https://link/video.mkv grid</code> — {sc('3x3 tiled contact-sheet collage')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
 
-    parts = (message.text or "").split()
+    parts = arg_str.split()
     grid_mode = False
     count = 6
-    if len(parts) >= 2:
-        arg = parts[1].strip().lower()
+    if len(parts) >= 1:
+        arg = parts[0].strip().lower()
         if arg in ("grid", "sheet", "collage"):
             grid_mode = True
             count = 9
@@ -594,7 +691,7 @@ async def screenshots_command(client: Client, message: Message):
     )
     workdir = os.path.join(download_dir, f"ss_{message.from_user.id}_{int(time.time())}")
     try:
-        in_path = await _download_replied_media(client, media_msg, status, workdir)
+        in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
         dur = get_duration(in_path) or 0
         if dur <= 0:
             raise RuntimeError("Could not detect video duration.")
@@ -732,11 +829,12 @@ async def extract_command(client: Client, message: Message):
     await AddUserToDatabase(client, message)
     _cleanup_expired_sessions()
 
-    media_msg = _get_media_msg(message)
-    if not media_msg:
+    media_msg, url_arg, _ = _extract_source_and_args(message)
+    if not media_msg and not url_arg:
         await message.reply_text(
             f"╭── {bsc('🎛 AUDIO & SUBTITLE EXTRACTOR')}\n"
-            f"│ {sc('Reply to any video or MKV/MP4 document with')} <code>/extract</code>\n"
+            f"│ {sc('Reply to any video/file or pass a direct link with')} <code>/extract</code>\n"
+            f"│ ▸ <code>/extract https://link/video.mkv</code>\n"
             f"│ {sc('Tap any Audio or Subtitle track button to extract it losslessly.')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
@@ -745,7 +843,7 @@ async def extract_command(client: Client, message: Message):
     status = await message.reply_text(f"🎛 {bsc('SCANNING AUDIO & SUBTITLE TRACKS...')}")
     workdir = os.path.join(download_dir, f"ext_{message.from_user.id}_{int(time.time())}")
     try:
-        in_path = await _download_replied_media(client, media_msg, status, workdir)
+        in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
         probe = await _probe_media(in_path)
         streams = probe.get("streams") or []
         a_streams = [s for s in streams if s.get("codec_type") == "audio"]
@@ -823,15 +921,15 @@ async def rename_command(client: Client, message: Message):
         return
     await AddUserToDatabase(client, message)
 
-    media_msg = _get_media_msg(message)
-    parts = (message.text or "").split(maxsplit=1)
-    new_name_raw = parts[1].strip() if len(parts) > 1 else ""
+    media_msg, url_arg, new_name_raw = _extract_source_and_args(message)
+    new_name_raw = re.sub(r"^\s*-n\s+", "", new_name_raw).strip().strip('"').strip("'")
 
-    if not media_msg or not new_name_raw:
+    if (not media_msg and not url_arg) or not new_name_raw:
         await message.reply_text(
             f"╭── {bsc('🏷 LOSSLESS RENAME & REMUX')}\n"
-            f"│ {sc('Reply to any video or document with:')}\n"
+            f"│ {sc('Reply to any video/file or pass a direct link with:')}\n"
             f"│ ▸ <code>/rename My New Movie 1080p.mkv</code>\n"
+            f"│ ▸ <code>/rename https://link/video.mkv My New Movie.mkv</code>\n"
             f"│ ▸ {sc('Zero re-encoding • Applies your thumbnail, caption & metadata')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
@@ -842,7 +940,7 @@ async def rename_command(client: Client, message: Message):
     out_dir = os.path.join(encode_dir, f"ren_{message.from_user.id}_{int(time.time())}")
     try:
         os.makedirs(out_dir, exist_ok=True)
-        in_path = await _download_replied_media(client, media_msg, status, workdir)
+        in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
         _, in_ext = os.path.splitext(in_path)
         in_ext = in_ext or ".mkv"
 
@@ -2234,33 +2332,35 @@ async def addsub_command(client: Client, message: Message):
         return
     await AddUserToDatabase(client, message)
 
-    media_msg = _get_media_msg(message)
-    if not media_msg or not _is_video_like(media_msg):
+    media_msg, url_arg, arg_str = _extract_source_and_args(message)
+    if (not media_msg or not _is_video_like(media_msg)) and not url_arg:
         await message.reply_text(
             f"╭── {bsc('💬 LOSSLESS SUBTITLE MUXER')}\n"
-            f"│ {sc('Reply to any video with')} <code>/addsub [lang]</code>\n"
-            f"│ <i>{sc('Example')}:</i> <code>/addsub eng</code> {sc('or')} <code>/addsub tel</code>\n"
-            f"│ {sc('Then send your')} <code>.srt</code> / <code>.ass</code> / <code>.vtt</code> {sc('file.')}\n"
+            f"│ {sc('Reply to any video/file or pass a direct link with')} <code>/addsub [lang]</code>\n"
+            f"│ <i>{sc('Example')}:</i> <code>/addsub tel</code> {sc('or')} <code>/addsub https://link/v.mkv eng</code>\n"
+            f"│ {sc('Then send your')} <code>.srt</code> / <code>.ass</code> / <code>.vtt</code> {sc('file or link.')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
 
-    parts = (message.text or "").split()
-    lang = re.sub(r"[^a-zA-Z]", "", parts[1])[:3].lower() if len(parts) > 1 else "eng"
+    parts = arg_str.split()
+    lang = re.sub(r"[^a-zA-Z]", "", parts[0])[:3].lower() if parts else "eng"
     lang = lang or "eng"
+    v_label = _media_display_name(media_msg) if media_msg else _url_short_label(url_arg)
 
     key = (message.chat.id, message.from_user.id)
     panel = await message.reply_text(
-        f"╭── {bsc('💬 SEND SUBTITLE FILE NOW')}\n"
-        f"│ ▸ {sc('Video')}: <code>{html.escape(_media_display_name(media_msg)[:60])}</code>\n"
+        f"╭── {bsc('💬 SEND SUBTITLE FILE OR LINK NOW')}\n"
+        f"│ ▸ {sc('Video')}: <code>{html.escape(v_label[:60])}</code>\n"
         f"│ ▸ {sc('Language Tag')}: <code>{lang.upper()}</code>\n"
-        f"│ {sc('Upload your')} <code>.srt</code> / <code>.ass</code> / <code>.vtt</code> {sc('file within 120s.')}\n"
+        f"│ {sc('Send your')} <code>.srt</code> / <code>.ass</code> / <code>.vtt</code> {sc('file or direct link within 120s.')}\n"
         f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
         reply_markup=InlineKeyboardMarkup([[btn("✖️ Cancel", callback_data="mtool:muxcancel:0", style="danger")]]),
     )
     _MUX_SESSIONS[key] = {
         "mode": "sub",
         "video_msg": media_msg,
+        "video_url": url_arg,
         "origin_msg": message,
         "panel_msg": panel,
         "lang": lang,
@@ -2274,33 +2374,35 @@ async def addaudio_command(client: Client, message: Message):
         return
     await AddUserToDatabase(client, message)
 
-    media_msg = _get_media_msg(message)
-    if not media_msg or not _is_video_like(media_msg):
+    media_msg, url_arg, arg_str = _extract_source_and_args(message)
+    if (not media_msg or not _is_video_like(media_msg)) and not url_arg:
         await message.reply_text(
             f"╭── {bsc('🎵 LOSSLESS AUDIO TRACK MUXER')}\n"
-            f"│ {sc('Reply to any video with')} <code>/addaudio [lang]</code>\n"
-            f"│ <i>{sc('Example')}:</i> <code>/addaudio tel</code> {sc('or')} <code>/addaudio hin</code>\n"
-            f"│ {sc('Then send your')} <code>.m4a</code> / <code>.aac</code> / <code>.mp3</code> / <code>.opus</code> / <code>.ac3</code> {sc('file.')}\n"
+            f"│ {sc('Reply to any video/file or pass a direct link with')} <code>/addaudio [lang]</code>\n"
+            f"│ <i>{sc('Example')}:</i> <code>/addaudio tel</code> {sc('or')} <code>/addaudio https://link/v.mkv hin</code>\n"
+            f"│ {sc('Then send your')} <code>.m4a</code> / <code>.aac</code> / <code>.mp3</code> / <code>.opus</code> / <code>.ac3</code> {sc('file or link.')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
 
-    parts = (message.text or "").split()
-    lang = re.sub(r"[^a-zA-Z]", "", parts[1])[:3].lower() if len(parts) > 1 else "und"
+    parts = arg_str.split()
+    lang = re.sub(r"[^a-zA-Z]", "", parts[0])[:3].lower() if parts else "und"
     lang = lang or "und"
+    v_label = _media_display_name(media_msg) if media_msg else _url_short_label(url_arg)
 
     key = (message.chat.id, message.from_user.id)
     panel = await message.reply_text(
-        f"╭── {bsc('🎵 SEND AUDIO FILE NOW')}\n"
-        f"│ ▸ {sc('Video')}: <code>{html.escape(_media_display_name(media_msg)[:60])}</code>\n"
+        f"╭── {bsc('🎵 SEND AUDIO FILE OR LINK NOW')}\n"
+        f"│ ▸ {sc('Video')}: <code>{html.escape(v_label[:60])}</code>\n"
         f"│ ▸ {sc('Language Tag')}: <code>{lang.upper()}</code>\n"
-        f"│ {sc('Upload your audio track within 120s (lossless mux).')}\n"
+        f"│ {sc('Send your audio track file or direct link within 120s (lossless mux).')}\n"
         f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
         reply_markup=InlineKeyboardMarkup([[btn("✖️ Cancel", callback_data="mtool:muxcancel:0", style="danger")]]),
     )
     _MUX_SESSIONS[key] = {
         "mode": "audio",
         "video_msg": media_msg,
+        "video_url": url_arg,
         "origin_msg": message,
         "panel_msg": panel,
         "lang": lang,
@@ -2392,17 +2494,24 @@ async def media_tools_collector(client: Client, message: Message):
         return
 
     mode = mux["mode"]
-    if mode == "sub":
-        if not message.document:
-            return
-        fname = (message.document.file_name or "").lower()
-        if not fname.endswith(_SUB_EXTS):
-            await message.reply_text(f"❌ {bsc('PLEASE SEND A .SRT, .ASS, OR .VTT SUBTITLE FILE.')}")
-            return
-    else:
-        if not _is_audio_like(message):
-            await message.reply_text(f"❌ {bsc('PLEASE SEND AN AUDIO FILE (.M4A, .AAC, .MP3, .OPUS, .AC3, .FLAC).')}")
-            return
+    trk_url_m = _ANY_URL_RE.search(message.text or message.caption or "")
+    trk_url = trk_url_m.group(0).rstrip(".,;)\]>") if trk_url_m else None
+    trk_msg = None
+
+    if not trk_url:
+        if mode == "sub":
+            if not message.document:
+                return
+            fname = (message.document.file_name or "").lower()
+            if not fname.endswith(_SUB_EXTS):
+                await message.reply_text(f"❌ {bsc('PLEASE SEND A .SRT, .ASS, OR .VTT SUBTITLE FILE OR LINK.')}")
+                return
+            trk_msg = message
+        else:
+            if not _is_audio_like(message):
+                await message.reply_text(f"❌ {bsc('PLEASE SEND AN AUDIO FILE OR LINK (.M4A, .AAC, .MP3, .OPUS, .AC3, .FLAC).')}")
+                return
+            trk_msg = message
 
     _MUX_SESSIONS.pop(key, None)
     status = mux["panel_msg"]
@@ -2412,8 +2521,8 @@ async def media_tools_collector(client: Client, message: Message):
     try:
         os.makedirs(workdir, exist_ok=True)
         os.makedirs(out_dir, exist_ok=True)
-        vid_path = await _download_replied_media(client, mux["video_msg"], status, os.path.join(workdir, "v"))
-        trk_path = await _download_replied_media(client, message, status, os.path.join(workdir, "t"))
+        vid_path = await _download_media_source(client, mux.get("video_msg"), mux.get("video_url"), status, os.path.join(workdir, "v"))
+        trk_path = await _download_media_source(client, trk_msg, trk_url, status, os.path.join(workdir, "t"))
 
         probe = await _probe_media(vid_path)
         streams = probe.get("streams") or []

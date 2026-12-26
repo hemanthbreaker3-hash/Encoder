@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 from pyrogram import filters
 
@@ -10,14 +11,31 @@ from ..utils.tasks import handle_tasks
 from ..utils.ui_style import bsc, sc
 
 
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
 def _has_tg_media(message) -> bool:
     return bool(
         (
             message.reply_to_message
-            and (message.reply_to_message.video or message.reply_to_message.document)
+            and (
+                message.reply_to_message.video
+                or message.reply_to_message.document
+                or message.reply_to_message.animation
+            )
         )
-        or (message.video or message.document)
+        or (message.video or message.document or message.animation)
     )
+
+
+def _has_any_url(message, parsed: dict) -> bool:
+    if parsed.get("url"):
+        return True
+    if message.reply_to_message:
+        r_txt = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+        if _URL_RE.search(r_txt):
+            return True
+    return False
 
 
 async def _enqueue_or_run(message, mode: str):
@@ -39,7 +57,7 @@ async def encode_video(client, message):
     await AddUserToDatabase(client, message)
 
     parsed = parse_command_flags(message.text or message.caption)
-    if parsed["url"]:
+    if _has_any_url(message, parsed):
         await _enqueue_or_run(message, "url")
         return
 
@@ -65,7 +83,7 @@ async def quick_encode(client, message):
     await AddUserToDatabase(client, message)
 
     parsed = parse_command_flags(message.text or message.caption)
-    if parsed["url"]:
+    if _has_any_url(message, parsed):
         await _enqueue_or_run(message, "url")
         return
 
@@ -90,7 +108,7 @@ async def quick_compress(client, message):
     await AddUserToDatabase(client, message)
 
     parsed = parse_command_flags(message.text or message.caption)
-    if parsed["url"]:
+    if _has_any_url(message, parsed):
         await _enqueue_or_run(message, "url")
         return
 
@@ -114,11 +132,12 @@ async def audio_features(client, message):
         return
     await AddUserToDatabase(client, message)
 
-    if not _has_tg_media(message):
+    parsed = parse_command_flags(message.text or message.caption)
+    if not _has_tg_media(message) and not _has_any_url(message, parsed):
         await message.reply(
-            f"╭── {bsc('⚠️ NO MEDIA FOUND!')}\n"
-            f"│ {sc('Reply to a multi-audio video/document with')} <code>/af</code>.\n"
-            f"│ ▸ {sc('Optional flags')}: <code>/af -en 480p,720p -h.265</code> {sc('or')} <code>/af -cm 720p -h.264</code>\n"
+            f"╭── {bsc('⚠️ NO MEDIA OR LINK FOUND!')}\n"
+            f"│ {sc('Reply to a multi-audio video/file or pass a direct URL with')} <code>/af</code>.\n"
+            f"│ ▸ {sc('Optional flags')}: <code>/af -en 480p,720p -h.265</code> {sc('or')} <code>/af https://... -cm 720p</code>\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
@@ -134,7 +153,7 @@ async def url_encode(client, message):
     await AddUserToDatabase(client, message)
 
     parsed = parse_command_flags(message.text or message.caption)
-    if not parsed["url"]:
+    if not _has_any_url(message, parsed):
         await message.reply_text(
             f"╭── {bsc('🔗 DIRECT LINK ENCODE USAGE')}\n"
             f"│ ▸ <code>/ddl [url] | [optional_name]</code>\n"
@@ -155,7 +174,7 @@ async def batch_encode(client, message):
     await AddUserToDatabase(client, message)
 
     parsed = parse_command_flags(message.text or message.caption)
-    has_url = bool(parsed["url"])
+    has_url = _has_any_url(message, parsed)
     has_reply_doc = bool(message.reply_to_message and message.reply_to_message.document)
     if not has_url and not has_reply_doc:
         await message.reply_text(

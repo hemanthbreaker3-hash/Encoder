@@ -49,11 +49,11 @@ async def on_task_complete():
         elif "/batch" in command:
             await handle_tasks(message, "batch")
         elif "/dl" in command:
-            await handle_tasks(message, "url" if parsed["url"] else "tg")
+            await handle_tasks(message, "url" if _resolve_task_url(message, parsed) else "tg")
         elif "/af" in command:
             await handle_tasks(message, "af")
         elif command in ("/en", "/encode", "/cm", "/compress"):
-            await handle_tasks(message, "url" if parsed["url"] else "tg")
+            await handle_tasks(message, "url" if _resolve_task_url(message, parsed) else "tg")
         else:
             if message.document or message.video:
                 if message.document and message.document.mime_type not in video_mimetype:
@@ -139,7 +139,11 @@ async def tg_task(message, msg):
 
 async def af_task(message, msg):
     parsed = parse_command_flags(message.text or message.caption)
-    filepath = await handle_tg_down(message, msg)
+    url = _resolve_task_url(message, parsed)
+    if url:
+        filepath = await handle_download_url(message, msg, False, parsed=parsed)
+    else:
+        filepath = await handle_tg_down(message, msg)
     if not filepath:
         await msg.edit(f"❌ {bsc('DOWNLOAD FAILED OR NO MEDIA FILE FOUND.')}")
         return
@@ -287,6 +291,20 @@ async def batch_task(message, msg):
     )
 
 
+_TASK_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def _resolve_task_url(message, parsed: dict) -> str | None:
+    if parsed.get("url"):
+        return parsed["url"]
+    if getattr(message, "reply_to_message", None):
+        r_txt = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+        m = _TASK_URL_RE.search(r_txt)
+        if m:
+            return m.group(0).rstrip(".,;)\]>")
+    return None
+
+
 def _sanitize_filename(name: str) -> str:
     clean = re.sub(r'[\\/*?:"<>|\r\n]+', "_", (name or "").strip())
     clean = clean.strip(". ")
@@ -297,7 +315,7 @@ async def handle_download_url(message, msg, batch, parsed=None):
     if parsed is None:
         parsed = parse_command_flags(message.text or message.caption)
 
-    url = parsed.get("url")
+    url = _resolve_task_url(message, parsed)
     custom_file_name = parsed.get("custom_name") if not batch else None
 
     if not url:
@@ -340,10 +358,10 @@ async def handle_tg_down(message, msg, mode="no_reply"):
     c_time = time.time()
 
     if message.reply_to_message and (
-        message.reply_to_message.video or message.reply_to_message.document
+        message.reply_to_message.video or message.reply_to_message.document or message.reply_to_message.animation
     ):
         target_msg = message.reply_to_message
-    elif message.video or message.document:
+    elif message.video or message.document or message.animation:
         target_msg = message
     elif mode == "reply" and message.reply_to_message:
         target_msg = message.reply_to_message
