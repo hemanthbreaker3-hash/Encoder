@@ -246,7 +246,7 @@ async def encode(
         if t_start and t_start > 0:
             trim_in_args = ["-ss", f"{float(t_start):.3f}"]
         if t_end is not None and t_end > (t_start or 0):
-            trim_dur_args = ["-t", f"{max(0.5, float(t_end) - float(t_start or 0)):.3f}", "-avoid_negative_ts", "make_zero"]
+            trim_dur_args = ["-t", f"{max(0.05, float(t_end) - float(t_start or 0)):.3f}", "-avoid_negative_ts", "make_zero"]
         elif trim_in_args:
             trim_dur_args = ["-avoid_negative_ts", "make_zero"]
     path, _extension = os.path.splitext(filepath)

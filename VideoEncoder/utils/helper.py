@@ -25,6 +25,7 @@ from .display_progress import TimeFormatter, _render_standalone_bar
 from .encoding import encode, extract_subs, get_last_encode_error
 import json
 from .task_tracker import get_active_task, progress_buttons, render_live_progress_card, update_task
+from .trim_renamer import apply_trim_clip_rename, prompt_trim_rename_before_upload
 from .ui_style import bsc, btn, sc
 from .uploads import upload_worker
 
@@ -305,21 +306,26 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
             return None
 
     trim_list = list(opts.get("trims") or ([] if not opts.get("trim") else [opts["trim"]]))
+    is_trim_task = bool(trim_list)
     trim_slots = trim_list if trim_list else [None]
     multi_trim = len(trim_slots) > 1
     total_q = len(qualities)
     total_passes = len(trim_slots) * total_q
     uploaded_results = []
+    produced_trim_clips = []
     last_link = None
     mode_tag = "WATERMARK REMOVAL" if opts.get("wr_only_source") else ("LOSSLESS COPY" if mode == "copy" else ("COMPRESS" if mode == "compress" else "ENCODE"))
+    trim_staging_dir = os.path.join(encode_dir, f"trim_stage_{user_id}_{int(time.time())}") if is_trim_task else None
 
     pass_idx = 0
     for clip_idx, trim_rng in enumerate(trim_slots, start=1):
         clip_tag = f"Clip {clip_idx}" if multi_trim else ""
         clip_desc = ""
+        range_lbl = ""
         if trim_rng:
             t1, t2 = trim_rng
             t_str = f"{_fmt_trim_ts(t1)}-{_fmt_trim_ts(t2) if t2 is not None else 'End'}"
+            range_lbl = f"{_fmt_trim_ts(t1)} → {_fmt_trim_ts(t2) if t2 is not None else 'END'}"
             clip_desc = f"Clip {clip_idx} ({t_str})" if multi_trim else f"Trim ({t_str})"
 
         for q in qualities:
@@ -382,6 +388,26 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
                 uploaded_results.append((q_label, None, err_detail or "Failed/Cancelled"))
                 continue
 
+            if is_trim_task:
+                # Stage clip in isolated sequence folder so clips never collide before pre-upload rename prompt
+                slot_dir = os.path.join(trim_staging_dir, f"c{pass_idx:03d}")
+                os.makedirs(slot_dir, exist_ok=True)
+                staged_name = os.path.basename(new_file)
+                staged_path = os.path.join(slot_dir, staged_name)
+                shutil.move(new_file, staged_path)
+                produced_trim_clips.append({
+                    "idx": pass_idx,
+                    "path": staged_path,
+                    "name": staged_name,
+                    "default_name": staged_name,
+                    "range_lbl": range_lbl,
+                    "size": os.path.getsize(staged_path) if os.path.isfile(staged_path) else 0,
+                    "q_label": q_label,
+                    "pass_info": pass_info,
+                    "upload_as": pass_opts.get("upload_as"),
+                })
+                continue
+
             try:
                 await msg.edit(
                     f"╭── {bsc(f'📤 {BOT_NAME} • UPLOADING ({pass_idx}/{total_passes})')}\n"
@@ -426,6 +452,63 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
             os.remove(filepath)
     except Exception:
         pass
+
+    # For trim tasks: show numbered trimmed list & ask for custom names (with optional extension) before sequential upload
+    if is_trim_task and produced_trim_clips:
+        try:
+            confirmed_clips = await prompt_trim_rename_before_upload(msg, message, produced_trim_clips)
+            if confirmed_clips is None:
+                try:
+                    await msg.edit(f"✖️ {bsc(f'{BOT_NAME} • TRIM UPLOAD CANCELLED.')}")
+                except Exception:
+                    pass
+                return None
+
+            total_ready = len(confirmed_clips)
+            for seq_i, cl in enumerate(confirmed_clips, start=1):
+                clip_path = cl["path"]
+                q_lbl = cl.get("q_label") or f"Clip {seq_i}"
+                p_info = f"{seq_i}/{total_ready}" if total_ready > 1 else None
+                try:
+                    clip_path = await apply_trim_clip_rename(cl)
+                    try:
+                        await msg.edit(
+                            f"╭── {bsc(f'📤 {BOT_NAME} • UPLOADING ({seq_i}/{total_ready})')}\n"
+                            f"│ ▸ {sc('Item')}: <code>{html.escape(q_lbl)}</code>\n"
+                            f"│ ▸ {sc('File')}: <code>{html.escape(os.path.basename(clip_path))}</code>\n"
+                            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                        )
+                    except Exception:
+                        pass
+                    update_task(
+                        stage="Uploading",
+                        filename=os.path.basename(clip_path),
+                        quality=q_lbl,
+                        pass_info=p_info,
+                        percent=0.0,
+                    )
+                    _up_as = cl.get("upload_as")
+                    link = await upload_worker(
+                        clip_path,
+                        message,
+                        msg,
+                        force_video=(_up_as == "video"),
+                        force_doc=(_up_as == "doc"),
+                    )
+                    last_link = link
+                    uploaded_results.append((q_lbl, link, None))
+                except Exception as e:
+                    LOGGER.error(f"Trim upload error for {q_lbl}: {e}")
+                    uploaded_results.append((q_lbl, None, str(e)))
+                finally:
+                    try:
+                        if clip_path and os.path.isfile(clip_path):
+                            os.remove(clip_path)
+                    except Exception:
+                        pass
+        finally:
+            if trim_staging_dir and os.path.isdir(trim_staging_dir):
+                shutil.rmtree(trim_staging_dir, ignore_errors=True)
 
     # Render crisp completion summary
     lines = [f"╭── {bsc(f'✅ {BOT_NAME} • {mode_tag} COMPLETE!')}", "│"]

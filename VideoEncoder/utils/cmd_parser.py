@@ -160,7 +160,8 @@ def _ends_with_video_ext(text: str) -> bool:
 
 def parse_timestamp_token(raw: str) -> Optional[float]:
     """
-    Parse HH:MM:SS(.ms), MM:SS(.ms), or seconds (e.g. '90', '90s', '01:30', '00::01::30') into float seconds.
+    Parse HH:MM:SS:ms, HH:MM:SS(.ms), MM:SS(.ms), or seconds
+    (e.g. '90', '90s', '01:30', '00:01:20:500', '00:01:20.500', '00::01::30') into float seconds.
     Tolerates accidental double colons ('::').
     """
     s = (raw or "").strip().lower()
@@ -171,8 +172,20 @@ def parse_timestamp_token(raw: str) -> Optional[float]:
         s = s[:-1]
     if ":" in s:
         parts = s.split(":")
-        if len(parts) not in (2, 3):
+        if len(parts) not in (2, 3, 4):
             return None
+        if len(parts) == 4:
+            # HH:MM:SS:ms (e.g. 00:01:20:500 -> 80.500s, 00:01:20:050 -> 80.050s)
+            if not re.fullmatch(r"\d+", parts[3]):
+                return None
+            try:
+                h, m, sec = float(parts[0]), float(parts[1]), float(parts[2])
+                ms_frac = float(f"0.{parts[3]}")
+            except ValueError:
+                return None
+            if h < 0 or m < 0 or sec < 0:
+                return None
+            return h * 3600.0 + m * 60.0 + sec + ms_frac
         try:
             nums = [float(p) for p in parts]
         except ValueError:
@@ -384,9 +397,12 @@ def resolve_wr_boxes(wr_regions: List[str], width: int, height: int) -> List[Tup
 
 
 def _fmt_trim_ts(sec: float) -> str:
-    s = max(0, int(round(sec)))
-    h, rem = divmod(s, 3600)
+    total_ms = max(0, int(round(float(sec) * 1000.0)))
+    total_s, ms = divmod(total_ms, 1000)
+    h, rem = divmod(total_s, 3600)
     m, ss = divmod(rem, 60)
+    if ms:
+        return f"{h:02d}:{m:02d}:{ss:02d}:{ms:03d}"
     return f"{h:02d}:{m:02d}:{ss:02d}"
 
 

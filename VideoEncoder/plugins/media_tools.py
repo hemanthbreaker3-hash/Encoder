@@ -23,6 +23,12 @@ from pyrogram.types import (
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, encode_dir, memory_file
 from ..utils.cmd_parser import build_task_opts, format_quality_label, parse_command_flags, parse_trim_ranges_from_str
+from ..utils.trim_renamer import (
+    apply_trim_clip_rename,
+    handle_trim_rename_callback,
+    handle_trim_rename_text,
+    prompt_trim_rename_before_upload,
+)
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.display_progress import (
@@ -119,8 +125,8 @@ def _cleanup_dir(path: str):
 
 
 def _parse_timestamp(raw: str) -> float:
-    """Parse HH:MM:SS(.ms), MM:SS(.ms), or raw seconds into float seconds."""
-    s = (raw or "").strip()
+    """Parse HH:MM:SS:ms, HH:MM:SS(.ms), MM:SS(.ms), or raw seconds into float seconds."""
+    s = re.sub(r":+", ":", (raw or "").strip()).strip(":")
     if not s:
         raise ValueError("Empty timestamp")
     if ":" in s:
@@ -135,6 +141,11 @@ def _parse_timestamp(raw: str) -> float:
             if h < 0 or m < 0 or sec < 0:
                 raise ValueError("Negative timestamp")
             return h * 3600.0 + m * 60.0 + sec
+        if len(parts) == 4 and re.fullmatch(r"\d+", parts[3]):
+            h, m, sec = float(parts[0]), float(parts[1]), float(parts[2])
+            if h < 0 or m < 0 or sec < 0:
+                raise ValueError("Negative timestamp")
+            return h * 3600.0 + m * 60.0 + sec + float(f"0.{parts[3]}")
         raise ValueError(f"Invalid timestamp: {raw}")
     val = float(s)
     if val < 0:
@@ -143,9 +154,12 @@ def _parse_timestamp(raw: str) -> float:
 
 
 def _fmt_ts(seconds: float) -> str:
-    sec = max(0, int(round(seconds)))
-    h, rem = divmod(sec, 3600)
+    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    total_s, ms = divmod(total_ms, 1000)
+    h, rem = divmod(total_s, 3600)
     m, s = divmod(rem, 60)
+    if ms:
+        return f"{h:02d}:{m:02d}:{s:02d}:{ms:03d}"
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
@@ -717,11 +731,13 @@ async def trim_command(client: Client, message: Message):
 
     if (not media_msg and not url_arg) or not arg_str:
         await message.reply_text(
-            f"╭── {bsc('✂️ LOSSLESS VIDEO TRIMMER (SINGLE & MULTI)')}\n"
+            f"╭── {bsc('✂️ LOSSLESS VIDEO TRIMMER (SINGLE, MULTI & MILLISECONDS)')}\n"
             f"│ {sc('Reply to any video/file or pass a direct link with 1 or unlimited ranges:')}\n"
-            f"│ ▸ <code>/trim 00:01:20 00:03:45</code>\n"
-            f"│ ▸ <code>/trim 00:01:00-00:02:00,00:05:00-00:06:30,00:10:00-00:12:00</code>\n"
-            f"│ ▸ <code>/trim https://link/video.mkv 1:20-3:45 -n Clip.mkv</code>\n"
+            f"│ ▸ {sc('Single')}: <code>/trim 00:01:20 00:03:45</code>\n"
+            f"│ ▸ {sc('Milliseconds')}: <code>/trim 00:01:20:500-00:03:45:250</code>\n"
+            f"│ ▸ {sc('Multi-Clip')}: <code>/trim 00:01:00:000-00:02:00:500,00:05:00:250-00:06:30:750</code>\n"
+            f"│ ▸ {sc('Direct Link')}: <code>/trim https://link/video.mkv 00:01:20:500-00:03:45:000</code>\n"
+            f"│ ▸ {sc('Before upload, bot shows numbered clip list (1., 2., ...) to rename with extension')}\n"
             f"│ ▸ {sc('Zero re-encoding • Preserves all audio & subtitle tracks')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
@@ -746,8 +762,8 @@ async def trim_command(client: Client, message: Message):
     if not trim_ranges:
         await message.reply_text(
             f"❌ {bsc('INVALID OR MISSING TIMESTAMPS')}\n"
-            f"▸ {sc('Single')}: <code>/trim 00:01:00-00:02:30</code>\n"
-            f"▸ {sc('Multiple')}: <code>/trim 00:01:00-00:02:00,00:05:00-00:06:30</code>"
+            f"▸ {sc('Single')}: <code>/trim 00:01:00-00:02:30</code> {sc('or')} <code>/trim 00:01:00:500-00:02:30:250</code>\n"
+            f"▸ {sc('Multiple')}: <code>/trim 00:01:00:000-00:02:00:500,00:05:00:250-00:06:30:000</code>"
         )
         return
 
@@ -768,7 +784,9 @@ async def trim_command(client: Client, message: Message):
         ok_count = 0
         fail_count = 0
         last_name = os.path.basename(in_path)
+        produced_clips = []
 
+        # Step 1: Trim ALL clips in exact sequence first
         for idx, (start_s, end_s) in enumerate(trim_ranges, start=1):
             end_lbl = _fmt_ts(end_s) if end_s is not None else "END"
             if custom_name:
@@ -777,7 +795,9 @@ async def trim_command(client: Client, message: Message):
                 out_name = f"{c_stem}{c_ext}"
             else:
                 out_name = f"{base}_[Clip_{idx}]{ext}" if total_clips > 1 else f"{base}_trim{ext}"
-            out_path = os.path.join(out_dir, out_name)
+            clip_sub = os.path.join(out_dir, f"c{idx:03d}")
+            os.makedirs(clip_sub, exist_ok=True)
+            out_path = os.path.join(clip_sub, out_name)
 
             try:
                 await status.edit_text(
@@ -792,7 +812,7 @@ async def trim_command(client: Client, message: Message):
                 "-i", in_path,
             ]
             if end_s is not None and end_s > start_s:
-                cmd.extend(["-t", f"{max(0.5, end_s - start_s):.3f}"])
+                cmd.extend(["-t", f"{max(0.05, end_s - start_s):.3f}"])
             cmd.extend([
                 "-map", v_map, "-map", "0:a?", "-map", "0:s?",
                 "-c", "copy",
@@ -809,21 +829,56 @@ async def trim_command(client: Client, message: Message):
                 LOGGER.warning(f"Trim clip {idx}/{total_clips} failed: {err[-200:] if err else rc}")
                 continue
 
+            produced_clips.append({
+                "idx": idx,
+                "path": out_path,
+                "name": out_name,
+                "default_name": out_name,
+                "range_lbl": f"{_fmt_ts(start_s)} → {end_lbl}",
+                "size": os.path.getsize(out_path),
+            })
+
+        # Free downloaded source once all clips are cut
+        _cleanup_dir(workdir)
+
+        if not produced_clips:
+            raise RuntimeError("No clips could be trimmed from the provided timestamps.")
+
+        # Step 2: Show numbered trimmed list & let user rename any/all clips (with optional extension) before upload
+        confirmed_clips = await prompt_trim_rename_before_upload(status, message, produced_clips)
+        if confirmed_clips is None:
             try:
-                await upload_to_tg(out_path, message, status, force_video=force_vid, force_doc=force_doc)
+                await status.edit_text(f"✖️ {bsc(f'{BOT_NAME} • TRIM UPLOAD CANCELLED.')}")
+            except Exception:
+                pass
+            return
+
+        # Step 3: Upload strictly in exact serial sequence (1..N)
+        total_ready = len(confirmed_clips)
+        for seq_i, cl in enumerate(confirmed_clips, start=1):
+            final_clip_path = cl["path"]
+            try:
+                final_clip_path = await apply_trim_clip_rename(cl)
+                try:
+                    await status.edit_text(
+                        f"📤 {bsc(f'UPLOADING CLIP {seq_i}/{total_ready}')}: <code>{html.escape(os.path.basename(final_clip_path))}</code>"
+                    )
+                except Exception:
+                    pass
+                await upload_to_tg(final_clip_path, message, status, force_video=force_vid, force_doc=force_doc)
                 ok_count += 1
-                last_name = os.path.basename(out_path)
+                last_name = os.path.basename(final_clip_path)
             except Exception as ue:
                 fail_count += 1
-                LOGGER.error(f"Trim clip {idx}/{total_clips} upload failed: {ue}")
+                LOGGER.error(f"Trim clip {seq_i}/{total_ready} upload failed: {ue}")
             finally:
-                if os.path.isfile(out_path):
+                if final_clip_path and os.path.isfile(final_clip_path):
                     try:
-                        os.remove(out_path)
+                        os.remove(final_clip_path)
                     except OSError:
                         pass
 
-        if total_clips == 1:
+        if total_clips == 1 and ok_count == 1:
             await _finish_upload_status(status, message, last_name)
         else:
             await status.edit_text(
@@ -1334,6 +1389,9 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
 
     if action == "noop":
         await cb.answer()
+        return
+    if action in ("trimup", "trimrst", "trimcancel", "trimpage"):
+        await handle_trim_rename_callback(cb, action, token)
         return
     if action in ("mergego", "mergeclr", "mergecancel", "mergename", "mergelang", "mergepage"):
         await _handle_merge_callback(client, cb, action, token)
@@ -3050,6 +3108,10 @@ async def media_tools_collector(client: Client, message: Message):
     if not message.from_user or not message.chat:
         return
     if message.text and message.text.startswith("/"):
+        return
+
+    # 0. Active pre-upload trim rename prompt
+    if await handle_trim_rename_text(message):
         return
 
     key = (message.chat.id, message.from_user.id)
