@@ -1459,18 +1459,28 @@ async def rename_command(client: Client, message: Message):
 # =====================================================================
 # Callback Handler for /mediainfo (.txt) and /extract track buttons
 # =====================================================================
+@app.on_callback_query(filters.regex("^mtool:trim"), group=0)
+async def trim_menu_callbacks(client: Client, cb: CallbackQuery):
+    data_str = cb.data.decode("utf-8", errors="ignore") if isinstance(cb.data, bytes) else str(cb.data or "")
+    parts = data_str.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    token = parts[2] if len(parts) > 2 else ""
+    LOGGER.info(f"Trim callback received: action={action} token={token} user={cb.from_user.id if cb.from_user else None}")
+    await handle_trim_rename_callback(cb, action, token)
+
+
 @app.on_callback_query(filters.regex("^mtool:"), group=1)
 async def media_tools_callbacks(client: Client, cb: CallbackQuery):
     _cleanup_expired_sessions()
-    parts = cb.data.split(":")
+    data_str = cb.data.decode("utf-8", errors="ignore") if isinstance(cb.data, bytes) else str(cb.data or "")
+    parts = data_str.split(":")
     action = parts[1] if len(parts) > 1 else ""
     token = parts[2] if len(parts) > 2 else ""
 
     if action == "noop":
         await cb.answer()
         return
-    if action in ("trimup", "trimrst", "trimcancel", "trimpage", "trimedit", "trimsel", "trimselall", "trimselclr"):
-        await handle_trim_rename_callback(cb, action, token)
+    if action.startswith("trim"):
         return
     if action in ("mergego", "mergeclr", "mergecancel", "mergename", "mergelang", "mergepage"):
         await _handle_merge_callback(client, cb, action, token)
@@ -3457,10 +3467,13 @@ async def addaudio_command(client: Client, message: Message):
     }
 
 
-@app.on_message(filters.incoming & (filters.text | filters.caption), group=1)
+@app.on_message(filters.incoming, group=1)
 async def trim_rename_text_listener(client: Client, message: Message):
-    if await handle_trim_rename_text(message):
-        return
+    try:
+        if await handle_trim_rename_text(message):
+            return
+    except Exception as e:
+        LOGGER.error(f"Trim rename text listener error: {e}")
 
 
 @app.on_message(filters.incoming, group=4)

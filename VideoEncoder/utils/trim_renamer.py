@@ -205,6 +205,7 @@ async def prompt_trim_rename_before_upload(
     }
     _TRIM_RENAME_SESSIONS[key] = sess
     _TRIM_RENAME_BY_TOKEN[token] = key
+    LOGGER.info(f"Trim menu opened: token={token} key={key} clips={len(clips)}")
 
     await _safe_edit_panel(sess, fallback_msg=origin_msg)
 
@@ -383,7 +384,7 @@ async def handle_trim_rename_callback(cb: CallbackQuery, action: str, token: str
             return
 
         if action == "trimsel":
-            parts = cb.data.split(":")
+            parts = (cb.data.decode("utf-8", errors="ignore") if isinstance(cb.data, bytes) else str(cb.data or "")).split(":")
             clip_idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
             if 1 <= clip_idx <= total:
                 if clip_idx in selected:
@@ -413,7 +414,7 @@ async def handle_trim_rename_callback(cb: CallbackQuery, action: str, token: str
             return
 
         if action == "trimedit":
-            parts = cb.data.split(":")
+            parts = (cb.data.decode("utf-8", errors="ignore") if isinstance(cb.data, bytes) else str(cb.data or "")).split(":")
             clip_idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
             if 1 <= clip_idx <= total:
                 if sess.get("awaiting_clip_idx") == clip_idx:
@@ -438,7 +439,7 @@ async def handle_trim_rename_callback(cb: CallbackQuery, action: str, token: str
             return
 
         if action == "trimpage":
-            parts = cb.data.split(":")
+            parts = (cb.data.decode("utf-8", errors="ignore") if isinstance(cb.data, bytes) else str(cb.data or "")).split(":")
             new_page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
             sess["page"] = new_page
             sess["expires"] = time.time() + 300
