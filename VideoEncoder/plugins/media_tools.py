@@ -1446,7 +1446,7 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
     if action == "noop":
         await cb.answer()
         return
-    if action in ("trimup", "trimrst", "trimcancel", "trimpage"):
+    if action in ("trimup", "trimrst", "trimcancel", "trimpage", "trimedit"):
         await handle_trim_rename_callback(cb, action, token)
         return
     if action in ("mergego", "mergeclr", "mergecancel", "mergename", "mergelang", "mergepage"):
@@ -3434,15 +3434,17 @@ async def addaudio_command(client: Client, message: Message):
     }
 
 
+@app.on_message(filters.incoming & (filters.text | filters.caption), group=1)
+async def trim_rename_text_listener(client: Client, message: Message):
+    if await handle_trim_rename_text(message):
+        return
+
+
 @app.on_message(filters.incoming, group=4)
 async def media_tools_collector(client: Client, message: Message):
     if not message.from_user or not message.chat:
         return
     if message.text and message.text.startswith("/"):
-        return
-
-    # 0. Active pre-upload trim rename prompt
-    if await handle_trim_rename_text(message):
         return
 
     key = (message.chat.id, message.from_user.id)
