@@ -156,10 +156,10 @@ async def af_task(message, msg):
         return
 
     audio_count = sum(1 for s in streams if s.get("codec_type") == "audio")
-    if audio_count < 2:
+    if audio_count < 1:
         await msg.edit(
-            f"ℹ️ {bsc(f'THIS FILE ONLY HAS {audio_count} AUDIO TRACK(S).')}\n"
-            f"{sc('At least 2 audio tracks are required for')} <code>/af</code>. {sc('Use')} <code>/dl</code> {sc('to encode directly.')}"
+            f"ℹ️ {bsc('THIS FILE HAS NO AUDIO TRACKS.')}\n"
+            f"{sc('At least 1 audio track is required for')} <code>/af</code>. {sc('Use')} <code>/dl</code> {sc('to process directly.')}"
         )
         if os.path.isfile(filepath):
             os.remove(filepath)

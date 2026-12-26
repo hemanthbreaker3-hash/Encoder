@@ -175,7 +175,7 @@ async def batch_encode(client, message):
 
     parsed = parse_command_flags(message.text or message.caption)
     has_url = _has_any_url(message, parsed)
-    has_reply_doc = bool(message.reply_to_message and message.reply_to_message.document)
+    has_reply_doc = bool((message.reply_to_message and message.reply_to_message.document) or message.document)
     if not has_url and not has_reply_doc:
         await message.reply_text(
             f"╭── {bsc('📦 BATCH ENCODE USAGE')}\n"

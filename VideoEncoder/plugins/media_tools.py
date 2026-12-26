@@ -36,6 +36,7 @@ from ..utils.languages import _lookup_lang
 from ..utils.task_tracker import clear_task, progress_buttons, render_live_progress_card, start_task, update_task
 from ..utils.ui_style import bsc, btn, sc
 from ..utils.uploads.telegram import _get_target_channels, upload_to_tg
+from ..utils.tg_stream_proxy import TelegramStreamProxy
 from ..utils.user_session import get_user_client
 
 # Short-lived session cache for interactive /extract and /mediainfo .txt export
@@ -639,48 +640,27 @@ async def mediainfo_command(client: Client, message: Message):
     status = await message.reply_text(f"🔎 {bsc('INSPECTING MEDIA STREAMS...')}")
     workdir = os.path.join(download_dir, f"mi_{uid}_{int(time.time())}")
     try:
-        local_target = None
-        probe_target_for_cli = None
         if url_arg:
             await status.edit_text(f"🔎 {bsc('SCRAPING & PROBING REMOTE URL (ZERO DOWNLOAD)...')}")
             probe_url, scraped_name, scraped_size = await _resolve_remote_media_url(url_arg)
             display_name = scraped_name or (probe_url.split("/")[-1].split("?")[0] or "Direct URL")
-            try:
-                probe = await _probe_media(probe_url)
-                if scraped_size and not int((probe.get("format") or {}).get("size") or 0):
-                    probe.setdefault("format", {})["size"] = str(scraped_size)
-                probe_target_for_cli = probe_url
-            except Exception:
-                local_target = await _download_media_source(client, None, url_arg, status, workdir)
-                display_name = os.path.basename(local_target)
-                probe = await _probe_media(local_target)
-                probe_target_for_cli = local_target
+            probe = await _probe_media(probe_url)
+            if scraped_size and not int((probe.get("format") or {}).get("size") or 0):
+                probe.setdefault("format", {})["size"] = str(scraped_size)
+            cli_txt = await _run_mediainfo_cli(probe_url)
         else:
-            # Zero-full-download head-chunk streaming probe (~8 MB only)
-            await status.edit_text(f"🔎 {bsc('FAST-PROBING MEDIA HEADER (NO FULL DOWNLOAD)...')}")
-            try:
-                head_path, true_size, true_dur, orig_name = await _stream_tg_head_for_probe(
-                    client, media_msg, workdir, limit_mb=8
-                )
-                probe = await _probe_media(head_path)
-                if not probe.get("streams"):
-                    raise RuntimeError("No streams in head chunk")
+            await status.edit_text(f"🔎 {bsc('STREAM-PROBING TELEGRAM MEDIA (ZERO DOWNLOAD)...')}")
+            async with TelegramStreamProxy(client, media_msg) as proxy:
+                display_name = proxy.file_name
+                probe = await _probe_media(proxy.url)
                 fmt = probe.setdefault("format", {})
-                if true_size:
-                    fmt["size"] = str(true_size)
-                if true_dur and not float(fmt.get("duration") or 0):
-                    fmt["duration"] = str(true_dur)
-                display_name = orig_name
-                probe_target_for_cli = head_path
-            except Exception as head_err:
-                LOGGER.info(f"Head-chunk probe fallback to full download: {head_err}")
-                local_target = await _download_media_source(client, media_msg, None, status, workdir)
-                display_name = os.path.basename(local_target)
-                probe = await _probe_media(local_target)
-                probe_target_for_cli = local_target
+                if proxy.file_size:
+                    fmt["size"] = str(proxy.file_size)
+                if proxy.duration and not float(fmt.get("duration") or 0):
+                    fmt["duration"] = str(proxy.duration)
+                cli_txt = await _run_mediainfo_cli(proxy.url)
 
         card_html, full_txt = _format_mediainfo_card(probe, display_name)
-        cli_txt = await _run_mediainfo_cli(probe_target_for_cli) if probe_target_for_cli else None
         report_txt = cli_txt or full_txt
 
         tg_url = await _publish_mediainfo_telegraph(display_name, full_txt, cli_txt=cli_txt)
@@ -777,58 +757,33 @@ async def trim_command(client: Client, message: Message):
         clip_dur = max(0.5, end_s - start_s)
         out_path = None
 
-        # Zero-full-download remote HTTP Range trim for Direct URLs
-        if url_arg and not media_msg:
-            await status.edit_text(f"✂️ {bsc(f'REMOTE TRIMMING {_fmt_ts(start_s)} → {_fmt_ts(end_s)} (NO FULL DOWNLOAD)...')}")
-            remote_url, scraped_name, _ = await _resolve_remote_media_url(url_arg)
-            base, ext = os.path.splitext(scraped_name or "remote_video.mkv")
-            ext = ext if ext and ext.lower() in (".mkv", ".mp4", ".mov", ".webm", ".ts") else ".mkv"
-            out_name = _sanitize_filename(custom_name, f"{base}_trim{ext}") if custom_name else f"{base}_trim{ext}"
-            if not os.path.splitext(out_name)[1]:
-                out_name += ext
-            candidate = os.path.join(out_dir, out_name)
-            cmd_remote = [
-                "ffmpeg", "-hide_banner", "-y",
-                *_http_ffmpeg_input_args(remote_url),
-                "-ss", f"{start_s:.3f}",
-                "-t", f"{clip_dur:.3f}",
-                "-i", remote_url,
-                "-map", "0:v", "-map", "0:a?", "-map", "0:s?",
-                "-c", "copy",
-                "-max_interleave_delta", "0",
-                "-avoid_negative_ts", "make_zero",
-                "-ignore_unknown",
-                candidate,
-            ]
-            rc_r, _, _ = await _run_cmd(cmd_remote, timeout=900)
-            if rc_r == 0 and os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
-                out_path = candidate
+        # Always download fully before trimming for 100% lossless keyframe & multi-track accuracy
+        from ..utils.encoding import _pick_primary_video_map
+        in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
+        base, ext = os.path.splitext(os.path.basename(in_path))
+        ext = ext or ".mkv"
+        out_name = _sanitize_filename(custom_name, f"{base}_trim{ext}") if custom_name else f"{base}_trim{ext}"
+        if not os.path.splitext(out_name)[1]:
+            out_name += ext
+        out_path = os.path.join(out_dir, out_name)
+        v_map = _pick_primary_video_map(in_path)
 
-        if not out_path:
-            in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
-            base, ext = os.path.splitext(os.path.basename(in_path))
-            ext = ext or ".mkv"
-            out_name = _sanitize_filename(custom_name, f"{base}_trim{ext}") if custom_name else f"{base}_trim{ext}"
-            if not os.path.splitext(out_name)[1]:
-                out_name += ext
-            out_path = os.path.join(out_dir, out_name)
-
-            await status.edit_text(f"✂️ {bsc(f'TRIMMING {_fmt_ts(start_s)} → {_fmt_ts(end_s)} (LOSSLESS)...')}")
-            cmd = [
-                "ffmpeg", "-hide_banner", "-y",
-                "-ss", f"{start_s:.3f}",
-                "-to", f"{end_s:.3f}",
-                "-i", in_path,
-                "-map", "0:v", "-map", "0:a?", "-map", "0:s?",
-                "-c", "copy",
-                "-max_interleave_delta", "0",
-                "-avoid_negative_ts", "make_zero",
-                "-ignore_unknown",
-                out_path,
-            ]
-            rc, _, err = await _run_cmd(cmd, timeout=900)
-            if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-                raise RuntimeError(err[-400:] if err else "FFmpeg trim failed.")
+        await status.edit_text(f"✂️ {bsc(f'TRIMMING {_fmt_ts(start_s)} → {_fmt_ts(end_s)} (LOSSLESS)...')}")
+        cmd = [
+            "ffmpeg", "-hide_banner", "-y",
+            "-ss", f"{start_s:.3f}",
+            "-i", in_path,
+            "-t", f"{clip_dur:.3f}",
+            "-map", v_map, "-map", "0:a?", "-map", "0:s?",
+            "-c", "copy",
+            "-max_interleave_delta", "0",
+            "-avoid_negative_ts", "make_zero",
+            "-ignore_unknown",
+            out_path,
+        ]
+        rc, _, err = await _run_cmd(cmd, timeout=900)
+        if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            raise RuntimeError(err[-400:] if err else "FFmpeg trim failed.")
 
         await upload_to_tg(out_path, message, status)
         await _finish_upload_status(status, message, os.path.basename(out_path))
@@ -929,35 +884,37 @@ async def sample_command(client: Client, message: Message):
                 return mkv_path, ""
             return None, (err2 or err1)
 
-        # Zero-full-download remote HTTP Range sample extraction for Direct URLs
+        # STRICTLY ZERO-DOWNLOAD sample extraction (NO full-download fallback)
         if url_arg and not media_msg:
-            await status.edit_text(f"🎞 {bsc(f'REMOTE-PROBING & EXTRACTING {sample_sec}S SAMPLE (NO FULL DOWNLOAD)...')}")
-            try:
-                remote_url, scraped_name, _ = await _resolve_remote_media_url(url_arg)
-                r_probe = await _probe_media(remote_url)
-                total_dur = float((r_probe.get("format") or {}).get("duration") or 0)
-                start_s = custom_start if custom_start is not None else (int(total_dur * 0.25) if total_dur > sample_sec * 2 else 0)
-                base, ext = os.path.splitext(_sanitize_filename(scraped_name, "Sample.mkv"))
-                v_map = _pick_primary_video_map_from_probe(r_probe)
-                await status.edit_text(f"🎞 {bsc(f'EXTRACTING {sample_sec}S SAMPLE FROM {_fmt_ts(start_s)} (NO FULL DOWNLOAD)...')}")
-                out_path, _ = await _cut_sample_from_source(remote_url, base, ext, v_map, start_s, is_remote=True)
-            except Exception as rem_err:
-                LOGGER.info(f"Remote sample fallback to download: {rem_err}")
-
-        if not out_path:
-            in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
-            total_dur = get_duration(in_path) or 0
+            await status.edit_text(f"🎞 {bsc(f'REMOTE-PROBING & EXTRACTING {sample_sec}S SAMPLE (ZERO DOWNLOAD)...')}")
+            remote_url, scraped_name, _ = await _resolve_remote_media_url(url_arg)
+            r_probe = await _probe_media(remote_url)
+            total_dur = float((r_probe.get("format") or {}).get("duration") or 0)
             start_s = custom_start if custom_start is not None else (int(total_dur * 0.25) if total_dur > sample_sec * 2 else 0)
-            from ..utils.encoding import _pick_primary_video_map
-            base, ext = os.path.splitext(os.path.basename(in_path))
-            v_map = _pick_primary_video_map(in_path)
-            await status.edit_text(f"🎞 {bsc(f'EXTRACTING {sample_sec}S VIDEO SAMPLE FROM {_fmt_ts(start_s)}...')}")
-            out_path, err = await _cut_sample_from_source(in_path, base, ext, v_map, start_s, is_remote=False)
+            base, ext = os.path.splitext(_sanitize_filename(scraped_name, "Sample.mkv"))
+            v_map = _pick_primary_video_map_from_probe(r_probe)
+            await status.edit_text(f"🎞 {bsc(f'STREAM-EXTRACTING {sample_sec}S SAMPLE FROM {_fmt_ts(start_s)}...')}")
+            out_path, err = await _cut_sample_from_source(remote_url, base, ext, v_map, start_s, is_remote=True)
             if not out_path:
                 raise RuntimeError(
-                    "Lossless stream-copy sample failed (re-encoding is strictly disabled). "
+                    "Zero-download remote sample extraction failed (download fallback is strictly disabled). "
                     + (err[-300:] if err else "")
                 )
+        else:
+            await status.edit_text(f"🎞 {bsc(f'MTPROTO STREAM-PROBING TELEGRAM MEDIA (ZERO DOWNLOAD)...')}")
+            async with TelegramStreamProxy(client, media_msg) as proxy:
+                r_probe = await _probe_media(proxy.url)
+                total_dur = float((r_probe.get("format") or {}).get("duration") or proxy.duration or 0)
+                start_s = custom_start if custom_start is not None else (int(total_dur * 0.25) if total_dur > sample_sec * 2 else 0)
+                base, ext = os.path.splitext(_sanitize_filename(proxy.file_name, "Sample.mkv"))
+                v_map = _pick_primary_video_map_from_probe(r_probe)
+                await status.edit_text(f"🎞 {bsc(f'STREAM-EXTRACTING {sample_sec}S SAMPLE FROM {_fmt_ts(start_s)} (ZERO DOWNLOAD)...')}")
+                out_path, err = await _cut_sample_from_source(proxy.url, base, ext, v_map, start_s, is_remote=True)
+                if not out_path:
+                    raise RuntimeError(
+                        "Zero-download Telegram stream sample failed (download fallback is strictly disabled). "
+                        + (err[-300:] if err else "")
+                    )
 
         # Strictly upload /sample as playable Telegram Video Media (NEVER Document/File)
         await upload_to_tg(out_path, message, status, force_video=True)
@@ -1017,42 +974,23 @@ async def screenshots_command(client: Client, message: Message):
         dur = 0.0
         base = "video"
 
-        # Zero-full-download remote HTTP Range screenshots for Direct URLs
-        if url_arg and not media_msg:
-            await status.edit_text(f"📸 {bsc('REMOTE-PROBING URL FOR SCREENSHOTS (NO FULL DOWNLOAD)...')}")
-            try:
-                remote_url, scraped_name, _ = await _resolve_remote_media_url(url_arg)
-                r_probe = await _probe_media(remote_url)
-                r_dur = float((r_probe.get("format") or {}).get("duration") or 0)
-                if r_dur > 0:
-                    in_source = remote_url
-                    is_remote = True
-                    dur = r_dur
-                    base = scraped_name or "Direct_URL"
-            except Exception as rem_err:
-                LOGGER.info(f"Remote /ss probe fallback to download: {rem_err}")
-
-        if not in_source:
-            in_source = await _download_media_source(client, media_msg, url_arg, status, workdir)
-            dur = get_duration(in_source) or 0
-            base = os.path.basename(in_source)
-
-        if dur <= 0:
-            raise RuntimeError("Could not detect video duration.")
-
-        http_args = _http_ffmpeg_input_args(in_source) if is_remote else []
-
-        async def _grab_seeked_frames(num_frames: int) -> list:
-            step = dur / (num_frames + 1)
+        async def _extract_ss_from_stream(stream_url: str, display_base: str, fallback_dur: float = 0.0):
+            r_probe = await _probe_media(stream_url)
+            r_dur = float((r_probe.get("format") or {}).get("duration") or fallback_dur or 0)
+            if r_dur <= 0:
+                raise RuntimeError("Could not detect video duration via zero-download stream probe.")
+            h_args = _http_ffmpeg_input_args(stream_url)
+            num_frames = 9 if grid_mode else count
+            step = r_dur / (num_frames + 1)
             grabbed = []
             for i in range(1, num_frames + 1):
                 ts = step * i
                 out_img = os.path.join(workdir, f"shot_{i:02d}.jpg")
                 cmd_f = [
                     "ffmpeg", "-hide_banner", "-y",
-                    *http_args,
+                    *h_args,
                     "-ss", f"{ts:.3f}",
-                    "-i", in_source,
+                    "-i", stream_url,
                     "-frames:v", "1",
                     "-q:v", "2",
                     out_img,
@@ -1060,25 +998,26 @@ async def screenshots_command(client: Client, message: Message):
                 rc_f, _, _ = await _run_cmd(cmd_f, timeout=90)
                 if rc_f == 0 and os.path.isfile(out_img) and os.path.getsize(out_img) > 0:
                     grabbed.append((out_img, _fmt_ts(ts)))
-            return grabbed
+            return r_dur, display_base, grabbed
+
+        # STRICTLY ZERO-DOWNLOAD screenshot extraction (NO full-download fallback)
+        if url_arg and not media_msg:
+            await status.edit_text(f"📸 {bsc('REMOTE-PROBING & CAPTURING SCREENSHOTS (ZERO DOWNLOAD)...')}")
+            remote_url, scraped_name, _ = await _resolve_remote_media_url(url_arg)
+            dur, base, grabbed_frames = await _extract_ss_from_stream(remote_url, scraped_name or "Direct_URL")
+        else:
+            await status.edit_text(f"📸 {bsc('MTPROTO STREAM-CAPTURING SCREENSHOTS (ZERO DOWNLOAD)...')}")
+            async with TelegramStreamProxy(client, media_msg) as proxy:
+                dur, base, grabbed_frames = await _extract_ss_from_stream(proxy.url, proxy.file_name, fallback_dur=proxy.duration)
 
         if grid_mode:
             sheet_path = os.path.join(workdir, "contact_sheet.jpg")
-            frames = await _grab_seeked_frames(9)
-            if len(frames) < 4 and is_remote:
-                # Fallback to local download if remote server blocked HTTP Range seeking
-                in_source = await _download_media_source(client, None, url_arg, status, workdir)
-                is_remote = False
-                http_args = []
-                base = os.path.basename(in_source)
-                frames = await _grab_seeked_frames(9)
-            if not frames:
-                raise RuntimeError("Contact sheet generation failed.")
-            # Stitch the 9 seeked frames into a 3x3 contact sheet (100x faster than full decode)
+            if not grabbed_frames:
+                raise RuntimeError("Zero-download contact sheet generation failed (download fallback is disabled).")
             inp_args = []
-            for fp, _ in frames[:9]:
+            for fp, _ in grabbed_frames[:9]:
                 inp_args.extend(["-i", fp])
-            concat_n = len(frames[:9])
+            concat_n = len(grabbed_frames[:9])
             filt = "".join(f"[{i}:v]scale=480:-2[v{i}];" for i in range(concat_n))
             filt += "".join(f"[v{i}]" for i in range(concat_n)) + f"concat=n={concat_n}:v=1:a=0,tile=3x3:padding=6:margin=6:color=black"
             cmd_tile = ["ffmpeg", "-hide_banner", "-y", *inp_args, "-filter_complex", filt, "-frames:v", "1", "-q:v", "2", sheet_path]
@@ -1101,16 +1040,9 @@ async def screenshots_command(client: Client, message: Message):
             else:
                 await message.reply_photo(photo=sheet_path, caption=sheet_cap)
         else:
-            shots = await _grab_seeked_frames(count)
-            if not shots and is_remote:
-                in_source = await _download_media_source(client, None, url_arg, status, workdir)
-                is_remote = False
-                http_args = []
-                base = os.path.basename(in_source)
-                shots = await _grab_seeked_frames(count)
-
+            shots = grabbed_frames
             if not shots:
-                raise RuntimeError("No screenshots could be extracted.")
+                raise RuntimeError("No screenshots could be extracted via zero-download stream (download fallback is disabled).")
 
             media_group = []
             for idx, (img_path, ts_lbl) in enumerate(shots):

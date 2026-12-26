@@ -170,6 +170,36 @@ def _parse_hhmmss(ts: str) -> float:
     return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
 
 
+def _apply_audio_map_args(args: list, audio_map) -> bool:
+    """
+    Apply /af audio_map to FFmpeg args.
+    Returns True if audio streams are mapped, False if muted (-an).
+    Supports dict {"mute": True}, dict {"tracks": [{"map", "title", "lang"}]}, or list [idx, ...].
+    """
+    if isinstance(audio_map, dict):
+        if audio_map.get("mute") or not audio_map.get("tracks"):
+            args.append("-an")
+            return False
+        tracks = audio_map["tracks"]
+        for out_i, tr in enumerate(tracks):
+            args.extend(["-map", f"0:{tr['map']}"])
+            args.extend([f"-disposition:a:{out_i}", "default" if out_i == 0 else "0"])
+            lang = (tr.get("lang") or "").strip()
+            if lang:
+                args.extend([f"-metadata:s:a:{out_i}", f"language={lang}"])
+            title = (tr.get("title") or "").strip()
+            if title:
+                args.extend([f"-metadata:s:a:{out_i}", f"title={title}"])
+        return True
+    if isinstance(audio_map, (list, tuple)) and audio_map:
+        for out_i, idx in enumerate(audio_map):
+            args.extend(["-map", f"0:{idx}"])
+            args.extend([f"-disposition:a:{out_i}", "default" if out_i == 0 else "0"])
+        return True
+    args.extend(["-map", "0:a?"])
+    return True
+
+
 async def encode(
     filepath,
     message,
@@ -250,12 +280,7 @@ async def encode(
             if os.path.abspath(output_filepath) == os.path.abspath(filepath):
                 output_filepath = os.path.join(encode_dir, f"{name}_remux{in_ext}")
         copy_args = ["-map", "0:v", "-map_chapters", "0", "-map_metadata", "0"]
-        if audio_map:
-            for idx in audio_map:
-                copy_args.extend(["-map", f"0:{idx}"])
-            copy_args.extend(["-disposition:a:0", "default"])
-        else:
-            copy_args.extend(["-map", "0:a?"])
+        _has_copy_audio = _apply_audio_map_args(copy_args, audio_map)
         copy_args.extend(["-map", "0:s?", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown"])
         if await db.get_metadata_w(user_id):
             meta_val = (
@@ -266,7 +291,7 @@ async def encode(
             copy_args.extend([
                 "-metadata", f"title={meta_val}",
                 "-metadata:s:v", f"title={meta_val}",
-                "-metadata:s:a", f"title={meta_val}",
+                *([] if isinstance(audio_map, dict) else ["-metadata:s:a", f"title={meta_val}"]),
             ])
         if output_filepath.lower().endswith((".mp4", ".mov", ".m4v")):
             copy_args.extend(["-movflags", "+faststart"])
@@ -463,7 +488,7 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
             args.extend([
                 "-metadata", f"title={meta_val}",
                 "-metadata:s:v", f"title={meta_val}",
-                "-metadata:s:a", f"title={meta_val}",
+                *([] if isinstance(audio_map, dict) else ["-metadata:s:a", f"title={meta_val}"]),
             ])
 
         # Subtitles (safely handle text vs bitmap subs across MKV/MP4/AVI)
@@ -477,12 +502,10 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
 
         # Audio Settings (Separate Encode Audio vs Compress Audio Settings)
         if a_i:
-            if audio_map:
-                for idx in audio_map:
-                    args.extend(["-map", f"0:{idx}"])
-                args.extend(["-disposition:a:0", "default"])
-            else:
-                args.extend(["-map", "0:a?"])
+            _keep_enc_audio = _apply_audio_map_args(args, audio_map)
+        else:
+            _keep_enc_audio = False
+        if _keep_enc_audio:
 
             if safe_fallback:
                 if a == "copy":

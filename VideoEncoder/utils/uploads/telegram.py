@@ -357,8 +357,26 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_
     as_doc = False if force_video else (await db.get_upload_as_doc(user_id) is True)
     file_size = os.path.getsize(new_file) if os.path.isfile(new_file) else 0
 
+    # Max Full-Speed cbgram + User Session routing whenever User Session + Log/Dump Channel is active
+    use_fast_session = False
+    if file_size >= TWO_GB_LIMIT_BYTES:
+        use_fast_session = True
+    elif file_size >= 5 * 1024 * 1024:
+        try:
+            _uc = await get_user_client()
+            _tgts = await _get_target_channels() if _uc is not None else []
+            if _uc is not None and _tgts:
+                use_fast_session = True
+        except Exception:
+            use_fast_session = False
+
     try:
-        up_lbl = "UPLOADING >2GB (4GB SESSION)" if file_size >= TWO_GB_LIMIT_BYTES else "UPLOADING TO DM"
+        if file_size >= TWO_GB_LIMIT_BYTES:
+            up_lbl = "UPLOADING >2GB (CBGRAM MAX SPEED)"
+        elif use_fast_session:
+            up_lbl = "UPLOADING TO DM (CBGRAM MAX SPEED)"
+        else:
+            up_lbl = "UPLOADING TO DM"
         update_task(stage="Uploading", filename=filename, percent=0.0, processed="0 B", total=humanbytes(file_size), speed="Starting...", eta="Calculating...")
         await msg.edit_text(
             _render_standalone_bar(up_lbl, 0.0, "0 B", humanbytes(file_size), "Starting...", "0s", "Calculating...")
@@ -366,20 +384,31 @@ async def upload_to_tg(new_file, message, msg, _allow_split: bool = True, force_
     except Exception:
         pass
 
-    if file_size >= TWO_GB_LIMIT_BYTES:
-        link = await _upload_large_via_user_session(
-            message=message,
-            msg=msg,
-            new_file=new_file,
-            caption=caption,
-            c_time=c_time,
-            thumb=thumb,
-            duration=duration,
-            width=width,
-            height=height,
-            parse_mode=parse_mode,
-            as_doc=as_doc,
-        )
+    if use_fast_session:
+        try:
+            link = await _upload_large_via_user_session(
+                message=message,
+                msg=msg,
+                new_file=new_file,
+                caption=caption,
+                c_time=c_time,
+                thumb=thumb,
+                duration=duration,
+                width=width,
+                height=height,
+                parse_mode=parse_mode,
+                as_doc=as_doc,
+            )
+        except Exception as us_err:
+            if file_size >= TWO_GB_LIMIT_BYTES:
+                raise
+            LOGGER.warning(f"User Session fast upload fallback to Bot (<2GB): {us_err}")
+            if as_doc:
+                link = await upload_doc(message, msg, c_time, caption, new_file, thumb=thumb, parse_mode=parse_mode)
+            else:
+                link = await upload_video(
+                    message, msg, new_file, caption, c_time, thumb, duration, width, height, parse_mode=parse_mode
+                )
     elif as_doc:
         link = await upload_doc(message, msg, c_time, caption, new_file, thumb=thumb, parse_mode=parse_mode)
     else:
@@ -670,7 +699,7 @@ async def _upload_large_via_user_session(
         )
 
     primary_channel = targets[0]
-    label = "🚀 Uploading >2GB Doc (4GB Session)..." if as_doc else "🚀 Uploading >2GB Video (4GB Session)..."
+    label = "🚀 Uploading Doc (cbgram Max Speed)..." if as_doc else "🚀 Uploading Video (cbgram Max Speed)..."
 
     async def _send_to_channel(cap_text, pmode):
         if as_doc:

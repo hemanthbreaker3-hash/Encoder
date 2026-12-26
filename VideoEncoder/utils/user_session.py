@@ -66,6 +66,9 @@ async def start_user_session(session_str: str) -> dict:
             _user_client = None
             _reset_meta()
 
+        # Max Full-Speed cbgram + cbcrypto tuning strictly for User Session client
+        user_max_concurrent = max(24, int(os.getenv("USER_MAX_CONCURRENT_TRANSMISSIONS", "32")), int(max_concurrent or 1))
+        user_workers = max(24, int(os.getenv("USER_WORKERS", "32")), int(workers_count or 1))
         client = Client(
             "ALONEKINGSTAR_USER_UPLOADER",
             in_memory=True,
@@ -73,9 +76,9 @@ async def start_user_session(session_str: str) -> dict:
             api_id=api_id,
             api_hash=api_hash,
             parse_mode=enums.ParseMode.HTML,
-            sleep_threshold=30,
-            max_concurrent_transmissions=max_concurrent,
-            workers=workers_count,
+            sleep_threshold=60,
+            max_concurrent_transmissions=user_max_concurrent,
+            workers=user_workers,
             ipv6=False,
             no_updates=True,
         )
@@ -102,7 +105,7 @@ async def start_user_session(session_str: str) -> dict:
             )
             LOGGER.info(
                 f"User Session Uploader active: {full_name} (@{me.username or 'no_username'}) | "
-                f"Premium={is_prem} | MaxUpload={_session_meta['max_gb']}GB | cbgram max_concurrent={max_concurrent}"
+                f"Premium={is_prem} | MaxUpload={_session_meta['max_gb']}GB | cbgram MAX_SPEED concurrent={user_max_concurrent} workers={user_workers}"
             )
             return dict(_session_meta)
         except Exception as e:

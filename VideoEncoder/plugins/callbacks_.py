@@ -471,3 +471,15 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
             await cb.answer("An error occurred. Please try again.", show_alert=True)
         except Exception:
             pass
+
+
+@app.on_message(filters.incoming & filters.text, group=5)
+async def audiosel_title_listener(client: Client, message):
+    if not message.from_user:
+        return
+    sess = sessions.get(message.from_user.id)
+    if sess and getattr(sess, "awaiting_title_idx", None) is not None:
+        try:
+            await sess.handle_title_message(message)
+        except Exception as e:
+            LOGGER.warning(f"AudioSelect title input error: {e}")
