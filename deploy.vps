@@ -334,15 +334,79 @@ if [[ "$LOG_CHANNEL_SET" == "0" ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 3. Auto-pick next free host PORT if configured PORT is already in use
+# 3. Stop & remove ANY old instance of THIS bot (no duplicate instances per box)
+#    Matches by: (a) identical BOT_TOKEN in any Docker container on this host,
+#    (b) same COMPOSE_PROJECT_NAME / OWN_CONTAINER, or (c) bare-metal python bot.
+#    Other bots with DIFFERENT BOT_TOKENs on the same VPS are left untouched.
 # ------------------------------------------------------------------------------
 CURRENT_PORT="${PORT:-8080}"
 OWN_CONTAINER="${COMPOSE_PROJECT_NAME}-bot"
 OWN_PORT=""
 
-if run_docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${OWN_CONTAINER}"; then
-  OWN_PORT="$(run_docker port "$OWN_CONTAINER" 2>/dev/null | head -n1 | sed -E 's/.*:([0-9]+)$/\1/' || true)"
+log_info "Checking for existing instances of this bot to stop cleanly..."
+OLD_CONTAINERS="$(python3 - "$SCRIPT_DIR/.env" "$OWN_CONTAINER" "$USE_SUDO" << 'PYEOF'
+import json, subprocess, sys
+
+env_path, own_name, use_sudo = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+bot_token = ""
+try:
+    with open(env_path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.startswith("BOT_TOKEN="):
+                bot_token = line.split("=", 1)[1].strip()
+                break
+except OSError:
+    pass
+
+docker_cmd = (["sudo", "docker"] if use_sudo else ["docker"])
+try:
+    ids = subprocess.check_output(docker_cmd + ["ps", "-aq"], text=True, stderr=subprocess.DEVNULL).split()
+except Exception:
+    ids = []
+
+matches = []
+if ids:
+    try:
+        raw = subprocess.check_output(docker_cmd + ["inspect", *ids], text=True, stderr=subprocess.DEVNULL)
+        infos = json.loads(raw)
+        for info in infos:
+            cid = info.get("Id", "")[:12]
+            cname = (info.get("Name") or "").lstrip("/")
+            envs = (info.get("Config") or {}).get("Env") or []
+            has_same_token = bool(bot_token and f"BOT_TOKEN={bot_token}" in envs)
+            if has_same_token or cname == own_name:
+                matches.append((cid, cname))
+    except Exception:
+        pass
+
+for cid, cname in matches:
+    print(f"{cid} {cname}")
+PYEOF
+)"
+
+if [[ -n "$OLD_CONTAINERS" ]]; then
+  while IFS=' ' read -r old_cid old_cname; do
+    [[ -z "$old_cid" ]] && continue
+    log_warn "Stopping & removing old bot instance: ${old_cname} (${old_cid})"
+    run_docker stop -t 10 "$old_cid" >/dev/null 2>&1 || true
+    run_docker rm -f "$old_cid" >/dev/null 2>&1 || true
+  done <<< "$OLD_CONTAINERS"
 fi
+
+# Tear down any stale compose services for this project
+run_compose -p "$COMPOSE_PROJECT_NAME" down --remove-orphans >/dev/null 2>&1 || true
+
+# Stop any stray bare-metal python3 -m VideoEncoder process on this host
+if command -v pkill >/dev/null 2>&1; then
+  pkill -f "python.*-m VideoEncoder" >/dev/null 2>&1 || true
+fi
+
+# Give kernel a brief moment to release TCP ports from stopped containers
+sleep 1
+
+# ------------------------------------------------------------------------------
+# 4. Auto-pick next free host PORT if configured PORT is already in use
+# ------------------------------------------------------------------------------
 
 is_port_busy() {
   local p="$1"
@@ -419,8 +483,8 @@ else
   run_compose -p "$COMPOSE_PROJECT_NAME" build
 fi
 
-log_info "Starting container..."
-run_compose -p "$COMPOSE_PROJECT_NAME" up -d --remove-orphans
+log_info "Starting fresh container..."
+run_compose -p "$COMPOSE_PROJECT_NAME" up -d --force-recreate --remove-orphans
 
 # ------------------------------------------------------------------------------
 # 5. Post-start Health & Crash-Loop Verification
