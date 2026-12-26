@@ -20,7 +20,7 @@ from pyrogram.types import (
 )
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, encode_dir, memory_file
-from ..utils.cmd_parser import build_task_opts, format_quality_label, parse_command_flags
+from ..utils.cmd_parser import build_task_opts, format_quality_label, parse_command_flags, parse_trim_ranges_from_str
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.display_progress import (
@@ -715,78 +715,121 @@ async def trim_command(client: Client, message: Message):
 
     if (not media_msg and not url_arg) or not arg_str:
         await message.reply_text(
-            f"╭── {bsc('✂️ LOSSLESS VIDEO TRIMMER')}\n"
-            f"│ {sc('Reply to any video/file or pass a direct link with start & end times:')}\n"
+            f"╭── {bsc('✂️ LOSSLESS VIDEO TRIMMER (SINGLE & MULTI)')}\n"
+            f"│ {sc('Reply to any video/file or pass a direct link with 1 or unlimited ranges:')}\n"
             f"│ ▸ <code>/trim 00:01:20 00:03:45</code>\n"
+            f"│ ▸ <code>/trim 00:01:00-00:02:00,00:05:00-00:06:30,00:10:00-00:12:00</code>\n"
             f"│ ▸ <code>/trim https://link/video.mkv 1:20-3:45 -n Clip.mkv</code>\n"
             f"│ ▸ {sc('Zero re-encoding • Preserves all audio & subtitle tracks')}\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
         return
 
-    # Optional -n CustomName
+    # Optional -n CustomName / -doc / -vid
     custom_name = None
-    name_match = re.search(r"\s-n\s+(.+)$", arg_str)
+    force_doc = False
+    force_vid = False
+    name_match = re.search(r"(?:^|\s)(?:-n|--name)\s+(.+?)(?=\s+-(?:doc|vid|video)\b|$)", arg_str, re.IGNORECASE)
     if name_match:
         custom_name = name_match.group(1).strip().strip('"').strip("'")
-        arg_str = arg_str[:name_match.start()].strip()
+        arg_str = (arg_str[:name_match.start()] + " " + arg_str[name_match.end():]).strip()
+    if re.search(r"(?:^|\s)--?doc\b", arg_str, re.IGNORECASE):
+        force_doc = True
+        arg_str = re.sub(r"(?:^|\s)--?doc\b", " ", arg_str, flags=re.IGNORECASE).strip()
+    if re.search(r"(?:^|\s)--?(?:vid|video)\b", arg_str, re.IGNORECASE):
+        force_vid = True
+        arg_str = re.sub(r"(?:^|\s)--?(?:vid|video)\b", " ", arg_str, flags=re.IGNORECASE).strip()
 
-    if "-" in arg_str and " " not in arg_str:
-        t_parts = arg_str.split("-", 1)
-    else:
-        t_parts = arg_str.split()
-
-    if len(t_parts) < 2:
-        await message.reply_text(f"❌ {bsc('PROVIDE BOTH START AND END TIME')}: <code>/trim 00:01:00 00:02:30</code>")
+    trim_ranges = parse_trim_ranges_from_str(arg_str)
+    if not trim_ranges:
+        await message.reply_text(
+            f"❌ {bsc('INVALID OR MISSING TIMESTAMPS')}\n"
+            f"▸ {sc('Single')}: <code>/trim 00:01:00-00:02:30</code>\n"
+            f"▸ {sc('Multiple')}: <code>/trim 00:01:00-00:02:00,00:05:00-00:06:30</code>"
+        )
         return
 
-    try:
-        start_s = _parse_timestamp(t_parts[0])
-        end_s = _parse_timestamp(t_parts[1])
-        if end_s <= start_s:
-            raise ValueError("End time must be greater than start time.")
-    except Exception as e:
-        await message.reply_text(f"❌ {bsc('INVALID TIMESTAMP')}: <code>{html.escape(str(e))}</code>")
-        return
-
-    status = await message.reply_text(f"✂️ {bsc(f'PREPARING LOSSLESS TRIM ({_fmt_ts(start_s)} → {_fmt_ts(end_s)})...')}")
+    total_clips = len(trim_ranges)
+    hdr_lbl = f"PREPARING {total_clips} LOSSLESS CLIPS..." if total_clips > 1 else f"PREPARING LOSSLESS TRIM ({_fmt_ts(trim_ranges[0][0])} → {_fmt_ts(trim_ranges[0][1]) if trim_ranges[0][1] is not None else 'END'})..."
+    status = await message.reply_text(f"✂️ {bsc(hdr_lbl)}")
     workdir = os.path.join(download_dir, f"trim_{message.from_user.id}_{int(time.time())}")
     out_dir = os.path.join(encode_dir, f"trim_{message.from_user.id}_{int(time.time())}")
     try:
         os.makedirs(out_dir, exist_ok=True)
-        clip_dur = max(0.5, end_s - start_s)
-        out_path = None
-
         # Always download fully before trimming for 100% lossless keyframe & multi-track accuracy
         from ..utils.encoding import _pick_primary_video_map
         in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
         base, ext = os.path.splitext(os.path.basename(in_path))
         ext = ext or ".mkv"
-        out_name = _sanitize_filename(custom_name, f"{base}_trim{ext}") if custom_name else f"{base}_trim{ext}"
-        if not os.path.splitext(out_name)[1]:
-            out_name += ext
-        out_path = os.path.join(out_dir, out_name)
         v_map = _pick_primary_video_map(in_path)
 
-        await status.edit_text(f"✂️ {bsc(f'TRIMMING {_fmt_ts(start_s)} → {_fmt_ts(end_s)} (LOSSLESS)...')}")
-        cmd = [
-            "ffmpeg", "-hide_banner", "-y",
-            "-ss", f"{start_s:.3f}",
-            "-i", in_path,
-            "-t", f"{clip_dur:.3f}",
-            "-map", v_map, "-map", "0:a?", "-map", "0:s?",
-            "-c", "copy",
-            "-max_interleave_delta", "0",
-            "-avoid_negative_ts", "make_zero",
-            "-ignore_unknown",
-            out_path,
-        ]
-        rc, _, err = await _run_cmd(cmd, timeout=900)
-        if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-            raise RuntimeError(err[-400:] if err else "FFmpeg trim failed.")
+        ok_count = 0
+        fail_count = 0
+        last_name = os.path.basename(in_path)
 
-        await upload_to_tg(out_path, message, status)
-        await _finish_upload_status(status, message, os.path.basename(out_path))
+        for idx, (start_s, end_s) in enumerate(trim_ranges, start=1):
+            end_lbl = _fmt_ts(end_s) if end_s is not None else "END"
+            if custom_name:
+                c_stem, c_ext = os.path.splitext(_sanitize_filename(custom_name, f"{base}_trim{ext}"))
+                c_ext = c_ext or ext
+                out_name = f"{c_stem} [Clip {idx}]{c_ext}" if total_clips > 1 else f"{c_stem}{c_ext}"
+            else:
+                out_name = f"{base}_[Clip_{idx}]{ext}" if total_clips > 1 else f"{base}_trim{ext}"
+            out_path = os.path.join(out_dir, out_name)
+
+            try:
+                await status.edit_text(
+                    f"✂️ {bsc(f'TRIMMING CLIP {idx}/{total_clips} ({_fmt_ts(start_s)} → {end_lbl})...')}"
+                )
+            except Exception:
+                pass
+
+            cmd = [
+                "ffmpeg", "-hide_banner", "-y",
+                "-ss", f"{start_s:.3f}",
+                "-i", in_path,
+            ]
+            if end_s is not None and end_s > start_s:
+                cmd.extend(["-t", f"{max(0.5, end_s - start_s):.3f}"])
+            cmd.extend([
+                "-map", v_map, "-map", "0:a?", "-map", "0:s?",
+                "-c", "copy",
+                "-max_interleave_delta", "0",
+                "-avoid_negative_ts", "make_zero",
+                "-ignore_unknown",
+                out_path,
+            ])
+            rc, _, err = await _run_cmd(cmd, timeout=900)
+            if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+                if total_clips == 1:
+                    raise RuntimeError(err[-400:] if err else "FFmpeg trim failed.")
+                fail_count += 1
+                LOGGER.warning(f"Trim clip {idx}/{total_clips} failed: {err[-200:] if err else rc}")
+                continue
+
+            try:
+                await upload_to_tg(out_path, message, status, force_video=force_vid, force_doc=force_doc)
+                ok_count += 1
+                last_name = os.path.basename(out_path)
+            except Exception as ue:
+                fail_count += 1
+                LOGGER.error(f"Trim clip {idx}/{total_clips} upload failed: {ue}")
+            finally:
+                if os.path.isfile(out_path):
+                    try:
+                        os.remove(out_path)
+                    except OSError:
+                        pass
+
+        if total_clips == 1:
+            await _finish_upload_status(status, message, last_name)
+        else:
+            await status.edit_text(
+                f"╭── {bsc(f'✅ {BOT_NAME} • MULTI-TRIM COMPLETE!')}\n"
+                f"│ ▸ {sc('Uploaded')}: <code>{ok_count}/{total_clips}</code> {sc('clips to your DM')}"
+                + (f" • <code>{fail_count}</code> {sc('failed')}" if fail_count else "") + "\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+            )
     except Exception as e:
         LOGGER.error(f"Trim error: {e}")
         await status.edit_text(f"❌ {bsc('TRIM FAILED')}: <code>{html.escape(str(e)[:400])}</code>")

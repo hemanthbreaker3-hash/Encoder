@@ -120,7 +120,7 @@ async def help_message(client, message):
         f"│ {bsc('🏷 UNIVERSAL MULTI-FLAG PIPELINE (COMBINE IN ANY ORDER)')}\n"
         f"│ ▸ <code>-wr [tl|tr|bl|br|x:y:w:h]</code> — {sc('Watermark removal (bare -wr = visual box)')}\n"
         f"│ ▸ <code>-af</code> — {sc('Audio Track Manager (delete/reorder/edit)')}\n"
-        f"│ ▸ <code>-trim START END</code> — {sc('Trim range in the same pass')}\n"
+        f"│ ▸ <code>-trim s1-e1,s2-e2,...</code> — {sc('Single or unlimited multi-clip trim')}\n"
         f"│ ▸ <code>-en 480p,720p</code> / <code>-cm 480p,720p</code> — {sc('Encode / Compress qualities')}\n"
         f"│ ▸ <code>-h.264</code> / <code>-h.265</code> • <code>-crf 24</code> • <code>-preset fast</code>\n"
         f"│ ▸ <code>-ext mp4</code> • <code>-nowm</code> • <code>-nometa</code> • <code>-nosub</code> • <code>-mute</code>\n"

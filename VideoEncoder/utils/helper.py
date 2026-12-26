@@ -19,7 +19,7 @@ from .. import (
     owner,
     sudo_users,
 )
-from .cmd_parser import format_quality_label
+from .cmd_parser import _fmt_trim_ts, format_quality_label
 from .database.access_db import db
 from .display_progress import TimeFormatter, _render_standalone_bar
 from .encoding import encode, extract_subs, get_last_encode_error
@@ -304,100 +304,121 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
             await msg.edit(f"⚠️ {bsc('COULD NOT EXTRACT SUBTITLES FOR HARDSUBBING.')}")
             return None
 
+    trim_list = list(opts.get("trims") or ([] if not opts.get("trim") else [opts["trim"]]))
+    trim_slots = trim_list if trim_list else [None]
+    multi_trim = len(trim_slots) > 1
     total_q = len(qualities)
+    total_passes = len(trim_slots) * total_q
     uploaded_results = []
     last_link = None
     mode_tag = "WATERMARK REMOVAL" if opts.get("wr_only_source") else ("LOSSLESS COPY" if mode == "copy" else ("COMPRESS" if mode == "compress" else "ENCODE"))
 
-    for idx, q in enumerate(qualities, start=1):
-        q_label = format_quality_label(q, mode=mode, codec=codec_override)
-        pass_info = f"{idx}/{total_q}" if total_q > 1 else None
-        try:
-            step_hdr = f"🎬 {BOT_NAME} • {mode_tag} ({idx}/{total_q})" if total_q > 1 else f"🎬 {BOT_NAME} • {mode_tag}"
-            await msg.edit(
-                f"╭── {bsc(step_hdr)}\n"
-                f"│ ▸ {sc('Target')}: <code>{html.escape(q_label)}</code>\n"
-                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
-            )
-        except Exception:
-            pass
+    pass_idx = 0
+    for clip_idx, trim_rng in enumerate(trim_slots, start=1):
+        clip_tag = f"Clip {clip_idx}" if multi_trim else ""
+        clip_desc = ""
+        if trim_rng:
+            t1, t2 = trim_rng
+            t_str = f"{_fmt_trim_ts(t1)}-{_fmt_trim_ts(t2) if t2 is not None else 'End'}"
+            clip_desc = f"Clip {clip_idx} ({t_str})" if multi_trim else f"Trim ({t_str})"
 
-        update_task(
-            stage="Remuxing (Lossless)" if mode == "copy" else ("Compressing" if mode == "compress" else "Encoding"),
-            filename=custom_name or os.path.basename(filepath),
-            mode=mode,
-            quality=q_label,
-            pass_info=pass_info,
-            percent=0.0,
-        )
-        new_file = await encode(
-            filepath,
-            message,
-            msg,
-            audio_map=audio_map,
-            mode=mode,
-            res_override=q,
-            pass_info=pass_info,
-            custom_name=custom_name,
-            multi_quality=(total_q > 1),
-            codec_override=codec_override,
-            task_opts=opts,
-        )
+        for q in qualities:
+            pass_idx += 1
+            base_q_label = format_quality_label(q, mode=mode, codec=codec_override)
+            q_label = f"{clip_desc} • {base_q_label}" if clip_desc else base_q_label
+            pass_info = f"{pass_idx}/{total_passes}" if total_passes > 1 else None
 
-        if not new_file:
-            err_detail = get_last_encode_error()
-            err_line = f"\n▸ {sc('Reason')}: <code>{html.escape(err_detail)}</code>" if err_detail else ""
-            if total_q == 1:
-                try:
-                    await msg.edit(f"❌ {bsc(f'{BOT_NAME} • {mode_tag} FAILED OR CANCELLED.')}{err_line}")
-                except Exception:
-                    await message.reply(f"❌ {bsc(f'{BOT_NAME} • {mode_tag} FAILED OR CANCELLED.')}{err_line}")
-                try:
-                    if filepath and os.path.isfile(filepath):
-                        os.remove(filepath)
-                except Exception:
-                    pass
-                return None
-            uploaded_results.append((q_label, None, err_detail or "Failed/Cancelled"))
-            continue
+            pass_opts = dict(opts)
+            pass_opts["trim"] = trim_rng
+            if clip_tag:
+                pass_opts["clip_tag"] = clip_tag
 
-        try:
-            await msg.edit(
-                f"╭── {bsc(f'📤 {BOT_NAME} • UPLOADING ({idx}/{total_q})')}\n"
-                f"│ ▸ {sc('Quality')}: <code>{html.escape(q_label)}</code>\n"
-                f"│ ▸ {sc('File')}: <code>{html.escape(os.path.basename(new_file))}</code>\n"
-                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
-            )
-        except Exception:
-            pass
+            try:
+                step_hdr = f"🎬 {BOT_NAME} • {mode_tag} ({pass_idx}/{total_passes})" if total_passes > 1 else f"🎬 {BOT_NAME} • {mode_tag}"
+                await msg.edit(
+                    f"╭── {bsc(step_hdr)}\n"
+                    f"│ ▸ {sc('Target')}: <code>{html.escape(q_label)}</code>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                )
+            except Exception:
+                pass
 
-        try:
             update_task(
-                stage="Uploading",
-                filename=os.path.basename(new_file),
+                stage="Remuxing (Lossless)" if mode == "copy" else ("Compressing" if mode == "compress" else "Encoding"),
+                filename=custom_name or os.path.basename(filepath),
+                mode=mode,
                 quality=q_label,
                 pass_info=pass_info,
                 percent=0.0,
             )
-            _up_as = opts.get("upload_as")
-            link = await upload_worker(
-                new_file,
+            new_file = await encode(
+                filepath,
                 message,
                 msg,
-                force_video=(_up_as == "video"),
-                force_doc=(_up_as == "doc"),
+                audio_map=audio_map,
+                mode=mode,
+                res_override=q,
+                pass_info=pass_info,
+                custom_name=custom_name,
+                multi_quality=(total_q > 1),
+                codec_override=codec_override,
+                task_opts=pass_opts,
             )
-            last_link = link
-            uploaded_results.append((q_label, link, None))
-        except Exception as e:
-            LOGGER.error(f"Upload error for {q_label}: {e}")
-            uploaded_results.append((q_label, None, str(e)))
-        finally:
+
+            if not new_file:
+                err_detail = get_last_encode_error()
+                err_line = f"\n▸ {sc('Reason')}: <code>{html.escape(err_detail)}</code>" if err_detail else ""
+                if total_passes == 1:
+                    try:
+                        await msg.edit(f"❌ {bsc(f'{BOT_NAME} • {mode_tag} FAILED OR CANCELLED.')}{err_line}")
+                    except Exception:
+                        await message.reply(f"❌ {bsc(f'{BOT_NAME} • {mode_tag} FAILED OR CANCELLED.')}{err_line}")
+                    try:
+                        if filepath and os.path.isfile(filepath):
+                            os.remove(filepath)
+                    except Exception:
+                        pass
+                    return None
+                uploaded_results.append((q_label, None, err_detail or "Failed/Cancelled"))
+                continue
+
             try:
-                if new_file and os.path.isfile(new_file):
-                    os.remove(new_file)
+                await msg.edit(
+                    f"╭── {bsc(f'📤 {BOT_NAME} • UPLOADING ({pass_idx}/{total_passes})')}\n"
+                    f"│ ▸ {sc('Item')}: <code>{html.escape(q_label)}</code>\n"
+                    f"│ ▸ {sc('File')}: <code>{html.escape(os.path.basename(new_file))}</code>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                )
             except Exception:
                 pass
+
+            try:
+                update_task(
+                    stage="Uploading",
+                    filename=os.path.basename(new_file),
+                    quality=q_label,
+                    pass_info=pass_info,
+                    percent=0.0,
+                )
+                _up_as = pass_opts.get("upload_as")
+                link = await upload_worker(
+                    new_file,
+                    message,
+                    msg,
+                    force_video=(_up_as == "video"),
+                    force_doc=(_up_as == "doc"),
+                )
+                last_link = link
+                uploaded_results.append((q_label, link, None))
+            except Exception as e:
+                LOGGER.error(f"Upload error for {q_label}: {e}")
+                uploaded_results.append((q_label, None, str(e)))
+            finally:
+                try:
+                    if new_file and os.path.isfile(new_file):
+                        os.remove(new_file)
+                except Exception:
+                    pass
 
     # Clean up original source file after all passes finish
     try:
@@ -408,7 +429,11 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
 
     # Render crisp completion summary
     lines = [f"╭── {bsc(f'✅ {BOT_NAME} • {mode_tag} COMPLETE!')}", "│"]
-    for q_label, link, err in uploaded_results:
+    _ok_cnt = sum(1 for _, _, _e in uploaded_results if not _e)
+    _fail_cnt = len(uploaded_results) - _ok_cnt
+    if len(uploaded_results) > 1:
+        lines.append(f"│ ▸ {sc('Total')}: <code>{_ok_cnt}/{len(uploaded_results)}</code> {sc('uploaded')}" + (f" • <code>{_fail_cnt}</code> {sc('failed')}" if _fail_cnt else ""))
+    for q_label, link, err in uploaded_results[:25]:
         if err:
             lines.append(f"│ ❌ <b>{sc(q_label)}</b>: <code>{html.escape(err[:80])}</code>")
         elif link and str(link).startswith("http"):
@@ -416,6 +441,8 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
         else:
             _dm_note = "Sent to your DM" if (getattr(message, "from_user", None) and getattr(message, "chat", None) and message.chat.id != message.from_user.id) else "Uploaded to your DM"
             lines.append(f"│ ✅ <b>{sc(q_label)}</b>: {sc(_dm_note)}")
+    if len(uploaded_results) > 25:
+        lines.append(f"│ <i>… +{len(uploaded_results) - 25} {sc('more clips delivered to your DM')}</i>")
     lines.append("│")
     lines.append(f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>")
 

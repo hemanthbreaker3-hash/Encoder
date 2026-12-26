@@ -231,6 +231,7 @@ async def encode(
     no_meta_flag = bool(opts.get("no_meta"))
     no_sub_flag = bool(opts.get("no_sub"))
     mute_flag = bool(opts.get("mute"))
+    clip_tag = (opts.get("clip_tag") or "").strip()
 
     is_compress = (mode == "compress")
     # If -wr delogo regions are active, video filtering requires an encode pass (cannot -c:v copy)
@@ -272,6 +273,8 @@ async def encode(
         else:
             out_ext = default_ext
             out_stem = clean_custom
+        if clip_tag:
+            out_stem = f"{out_stem} [{clip_tag}]"
         if multi_quality and res_override and res_override != "OG":
             out_stem = f"{out_stem} [{res_override}p]"
         elif multi_quality and is_compress:
@@ -279,10 +282,12 @@ async def encode(
         output_filepath = os.path.join(encode_dir, out_stem + out_ext)
     else:
         suffix = ""
+        if clip_tag:
+            suffix += f"_[{clip_tag.replace(' ', '_')}]"
         if res_override and res_override != "OG":
-            suffix = f"_[{res_override}p_CM]" if is_compress else f"_[{res_override}p]"
+            suffix += f"_[{res_override}p_CM]" if is_compress else f"_[{res_override}p]"
         elif is_compress:
-            suffix = "_[Compressed]"
+            suffix += "_[Compressed]"
         out_ext = default_ext
         output_filepath = os.path.join(encode_dir, name + suffix + out_ext)
 
@@ -302,7 +307,8 @@ async def encode(
     if is_copy:
         in_ext = f".{ext_ov.lower()}" if ext_ov else (os.path.splitext(filepath)[1].lower() or ".mkv")
         if not clean_custom:
-            output_filepath = os.path.join(encode_dir, name + in_ext)
+            _c_suf = f"_[{clip_tag.replace(' ', '_')}]" if clip_tag else ""
+            output_filepath = os.path.join(encode_dir, name + _c_suf + in_ext)
             if os.path.abspath(output_filepath) == os.path.abspath(filepath):
                 output_filepath = os.path.join(encode_dir, f"{name}_remux{in_ext}")
         copy_args = ["-map", "0:v", "-map_chapters", "0", "-map_metadata", "0"]

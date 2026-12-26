@@ -159,10 +159,14 @@ def _ends_with_video_ext(text: str) -> bool:
 
 
 def parse_timestamp_token(raw: str) -> Optional[float]:
-    """Parse HH:MM:SS(.ms), MM:SS(.ms), or seconds (e.g. '90', '90s', '01:30') into float seconds."""
+    """
+    Parse HH:MM:SS(.ms), MM:SS(.ms), or seconds (e.g. '90', '90s', '01:30', '00::01::30') into float seconds.
+    Tolerates accidental double colons ('::').
+    """
     s = (raw or "").strip().lower()
     if not s:
         return None
+    s = re.sub(r":+", ":", s).strip(":")
     if s.endswith("s") and re.fullmatch(r"\d+(?:\.\d+)?s", s):
         s = s[:-1]
     if ":" in s:
@@ -182,6 +186,77 @@ def parse_timestamp_token(raw: str) -> Optional[float]:
         val = float(s)
         return val if val >= 0 else None
     return None
+
+
+def _parse_single_trim_segment(seg: str) -> Optional[Tuple[float, Optional[float]]]:
+    """Parse 'START-END' (or 'START_END' / 'START to END') into (start_s, end_s) or None."""
+    s = (seg or "").strip()
+    if not s or s.startswith("-") or s.startswith(("http://", "https://")):
+        return None
+    if "-" in s:
+        a, b = s.split("-", 1)
+        t_a = parse_timestamp_token(a)
+        t_b = parse_timestamp_token(b)
+        if t_a is not None and t_b is not None and t_b > t_a:
+            return (t_a, t_b)
+        return None
+    return None
+
+
+def parse_trim_ranges_from_str(raw: str) -> List[Tuple[float, Optional[float]]]:
+    """
+    Parse unlimited trim ranges from a string:
+      - '00:01:00-00:02:00,00:05:00-00:06:30,00:10:00-00:12:00'
+      - '00::01::00-00:02::00, 00::05::00-00::06::30'
+      - '00:01:00 00:02:30'
+      - '00:01:00-00:02:00 00:05:00-00:06:00'
+    """
+    text = (raw or "").strip()
+    if not text:
+        return []
+    # Normalize spaces around commas/semicolons and hyphens between timestamps
+    norm = re.sub(r"\s*([,;])\s*", r"\1", text)
+    norm = re.sub(r"\s*-\s*", "-", norm)
+    ranges: List[Tuple[float, Optional[float]]] = []
+    tokens = norm.split()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.startswith("-") or tok.startswith(("http://", "https://")):
+            break
+        # Comma/semicolon-separated list of ranges
+        if "," in tok or ";" in tok:
+            segs = [p.strip() for p in re.split(r"[,;]+", tok) if p.strip()]
+            parsed_any = False
+            for seg in segs:
+                rng = _parse_single_trim_segment(seg)
+                if rng:
+                    ranges.append(rng)
+                    parsed_any = True
+            if parsed_any:
+                i += 1
+                continue
+            break
+        # Single 'START-END' token
+        rng = _parse_single_trim_segment(tok)
+        if rng:
+            ranges.append(rng)
+            i += 1
+            continue
+        # Pair of bare timestamps: 'START END'
+        t1 = parse_timestamp_token(tok)
+        if t1 is not None:
+            if i + 1 < len(tokens):
+                t2 = parse_timestamp_token(tokens[i + 1])
+                if t2 is not None and t2 > t1:
+                    ranges.append((t1, t2))
+                    i += 2
+                    continue
+            ranges.append((t1, None))
+            i += 1
+            continue
+        break
+    return ranges
 
 
 def _parse_single_wr_item(item: str) -> Optional[str]:
@@ -343,6 +418,7 @@ def parse_command_flags(text: Optional[str]) -> dict:
             "wr": False,
             "wr_regions": [],
             "trim": None,
+            "trims": [],
             "crf": None,
             "preset": None,
             "ext": None,
@@ -365,7 +441,7 @@ def parse_command_flags(text: Optional[str]) -> dict:
     af_flag = cmd == "/af"
     wr_flag = cmd in ("/wr", "/delogo", "/remwm")
     wr_regions: List[str] = []
-    trim_range: Optional[Tuple[float, Optional[float]]] = None
+    trim_ranges: List[Tuple[float, Optional[float]]] = []
     crf_override: Optional[int] = None
     preset_override: Optional[str] = None
     ext_override: Optional[str] = None
@@ -499,29 +575,57 @@ def parse_command_flags(text: Optional[str]) -> dict:
                 i += 1
                 continue
 
-            # Trim flag (-trim / -cut START [END] or START-END)
+            # Trim flag (-trim / -cut): supports unlimited single or multi ranges
+            # e.g. -trim 00:01:00-00:02:00,00:05:00-00:06:00 or -trim 00:01:00 00:02:00
             if key in ("trim", "cut"):
                 i += 1
-                if i < n_toks:
+                while i < n_toks:
                     nxt = tokens[i]
-                    if "-" in nxt and not nxt.startswith("-"):
-                        p_a, p_b = nxt.split("-", 1)
-                        t_a = parse_timestamp_token(p_a)
-                        t_b = parse_timestamp_token(p_b)
-                        if t_a is not None and t_b is not None and t_b > t_a:
-                            trim_range = (t_a, t_b)
+                    if nxt.startswith("-") or nxt.startswith(("http://", "https://")):
+                        break
+                    # Strip trailing comma if user wrote '00:01:00-00:02:00, 00:05:00-00:06:00'
+                    nxt_clean = nxt.strip(",;")
+                    if not nxt_clean:
+                        i += 1
+                        continue
+                    # Comma/semicolon-separated ranges inside one token
+                    if "," in nxt_clean or ";" in nxt_clean:
+                        segs = [p.strip() for p in re.split(r"[,;]+", nxt_clean) if p.strip()]
+                        parsed_segs = []
+                        all_ok = True
+                        for seg in segs:
+                            rng = _parse_single_trim_segment(seg)
+                            if rng:
+                                parsed_segs.append(rng)
+                            else:
+                                all_ok = False
+                                break
+                        if all_ok and parsed_segs:
+                            trim_ranges.extend(parsed_segs)
                             i += 1
                             continue
-                    t1 = parse_timestamp_token(nxt)
+                        break
+                    # Single 'START-END' token
+                    rng = _parse_single_trim_segment(nxt_clean)
+                    if rng:
+                        trim_ranges.append(rng)
+                        i += 1
+                        continue
+                    # Bare timestamp pair 'START END' (or single 'START')
+                    t1 = parse_timestamp_token(nxt_clean)
                     if t1 is not None:
                         i += 1
                         t2 = None
                         if i < n_toks:
-                            cand_t2 = parse_timestamp_token(tokens[i])
-                            if cand_t2 is not None and cand_t2 > t1:
-                                t2 = cand_t2
-                                i += 1
-                        trim_range = (t1, t2)
+                            cand_raw = tokens[i].strip(",;")
+                            if not cand_raw.startswith("-") and "-" not in cand_raw and "," not in cand_raw:
+                                cand_t2 = parse_timestamp_token(cand_raw)
+                                if cand_t2 is not None and cand_t2 > t1:
+                                    t2 = cand_t2
+                                    i += 1
+                        trim_ranges.append((t1, t2))
+                        continue
+                    break
                 continue
 
             # CRF override (-crf 24)
@@ -609,7 +713,8 @@ def parse_command_flags(text: Optional[str]) -> dict:
         "af": af_flag,
         "wr": wr_flag,
         "wr_regions": wr_regions,
-        "trim": trim_range,
+        "trim": trim_ranges[0] if trim_ranges else None,
+        "trims": trim_ranges,
         "crf": crf_override,
         "preset": preset_override,
         "ext": ext_override,
@@ -639,6 +744,7 @@ def build_task_opts(parsed: dict, wr_regions_override: Optional[List[str]] = Non
     return {
         "wr_regions": regions,
         "trim": parsed.get("trim"),
+        "trims": list(parsed.get("trims") or ([] if not parsed.get("trim") else [parsed["trim"]])),
         "crf": parsed.get("crf"),
         "preset": parsed.get("preset"),
         "ext": parsed.get("ext"),
@@ -673,8 +779,11 @@ def format_pipeline_summary(parsed: dict, wr_regions: Optional[List[str]] = None
             badges.append("WR(Interactive)")
     if parsed.get("af"):
         badges.append("AF")
-    if parsed.get("trim"):
-        t1, t2 = parsed["trim"]
+    trims_list = parsed.get("trims") or ([] if not parsed.get("trim") else [parsed["trim"]])
+    if len(trims_list) > 1:
+        badges.append(f"Trim({len(trims_list)} Clips)")
+    elif len(trims_list) == 1:
+        t1, t2 = trims_list[0]
         badges.append(f"Trim({_fmt_trim_ts(t1)}-{_fmt_trim_ts(t2) if t2 is not None else 'End'})")
     if parsed.get("crf") is not None:
         badges.append(f"CRF {parsed['crf']}")
