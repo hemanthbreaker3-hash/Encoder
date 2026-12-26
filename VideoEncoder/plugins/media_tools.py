@@ -13,7 +13,7 @@ import tarfile
 import urllib.request
 import zipfile
 
-from pyrogram import Client, StopPropagation, enums, filters
+from pyrogram import Client, enums, filters
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
@@ -25,6 +25,7 @@ from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, encode_dir, memo
 from ..utils.audio_lang import build_default_audio_lang_args, is_untagged_lang, normalize_iso_lang, probe_audio_langs_async
 from ..utils.cmd_parser import build_task_opts, format_quality_label, parse_command_flags, parse_trim_ranges_from_str
 from ..utils.trim_renamer import (
+    _safe_answer_cb,
     apply_trim_clip_rename,
     handle_trim_rename_callback,
     handle_trim_rename_text,
@@ -1344,7 +1345,8 @@ async def extract_command(client: Client, message: Message):
         return
 
     status = await message.reply_text(f"🎛 {bsc('SCANNING AUDIO & SUBTITLE TRACKS...')}")
-    workdir = os.path.join(download_dir, f"ext_{message.from_user.id}_{int(time.time())}")
+    ext_uid = message.from_user.id if message.from_user else message.chat.id
+    workdir = os.path.join(download_dir, f"ext_{ext_uid}_{int(time.time())}")
     try:
         in_path = await _download_media_source(client, media_msg, url_arg, status, workdir)
         probe = await _probe_media(in_path)
@@ -1397,7 +1399,7 @@ async def extract_command(client: Client, message: Message):
 
         _MTOOL_SESSIONS[token] = {
             "type": "extract",
-            "uid": message.from_user.id,
+            "uid": ext_uid,
             "origin_msg": message,
             "file": in_path,
             "workdir": workdir,
@@ -1501,7 +1503,6 @@ async def trim_menu_callbacks(client: Client, cb: CallbackQuery):
     token = parts[2] if len(parts) > 2 else ""
     LOGGER.info(f"Trim callback received: action={action} token={token} user={cb.from_user.id if cb.from_user else None}")
     await handle_trim_rename_callback(cb, action, token)
-    raise StopPropagation
 
 
 @app.on_callback_query(filters.regex("^mtool:"), group=1)
@@ -1513,7 +1514,7 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
     token = parts[2] if len(parts) > 2 else ""
 
     if action == "noop":
-        await cb.answer()
+        await _safe_answer_cb(cb)
         return
     if action.startswith("trim"):
         return
@@ -1523,7 +1524,7 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
     if action == "muxcancel":
         key = (cb.message.chat.id, cb.from_user.id)
         _MUX_SESSIONS.pop(key, None)
-        await cb.answer("Cancelled.")
+        await _safe_answer_cb(cb, "Cancelled.")
         try:
             await cb.message.delete()
         except Exception:
@@ -1534,11 +1535,11 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
     if action == "close":
         if sess:
             if cb.from_user.id != sess["uid"]:
-                await cb.answer("Only the requester can close this menu.", show_alert=True)
+                await _safe_answer_cb(cb, "Only the requester can close this menu.", show_alert=True)
                 return
             _MTOOL_SESSIONS.pop(token, None)
             _cleanup_dir(sess.get("workdir"))
-        await cb.answer("Closed.")
+        await _safe_answer_cb(cb, "Closed.")
         try:
             await cb.message.delete()
         except Exception:
@@ -1546,17 +1547,17 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
         return
 
     if not sess:
-        await cb.answer("⏳ Session expired. Run the command again.", show_alert=True)
+        await _safe_answer_cb(cb, "⏳ Session expired. Run the command again.", show_alert=True)
         return
 
     if cb.from_user.id != sess["uid"]:
-        await cb.answer("Only the requester can use these buttons.", show_alert=True)
+        await _safe_answer_cb(cb, "Only the requester can use these buttons.", show_alert=True)
         return
 
     try:
         if action == "mitxt":
             doc = memory_file(name=sess["name"], contents=sess["txt"], bytes=True)
-            await cb.answer("📄 Sending full MediaInfo report...")
+            await _safe_answer_cb(cb, "📄 Sending full MediaInfo report...")
             mi_cap = f"📄 {bsc(f'{BOT_NAME} • FULL MEDIAINFO REPORT')}\n<i>⚡ {BOT_HANDLE}</i>"
             if cb.from_user and cb.message and cb.message.chat and cb.message.chat.id != cb.from_user.id:
                 try:
@@ -1568,21 +1569,21 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
 
         elif action == "ext":
             if sess.get("running"):
-                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                await _safe_answer_cb(cb, "⏳ Extraction already in progress...", show_alert=True)
                 return
             tid = parts[3] if len(parts) > 3 else ""
             track = sess["tracks"].get(tid)
             if not track:
-                await cb.answer("Track not found.", show_alert=True)
+                await _safe_answer_cb(cb, "Track not found.", show_alert=True)
                 return
             sess["expires"] = time.time() + _MTOOL_TTL
             selected = sess.setdefault("selected", set())
             if tid in selected:
                 selected.remove(tid)
-                await cb.answer(f"Deselected {tid.upper()}")
+                await _safe_answer_cb(cb, f"Deselected {tid.upper()}")
             else:
                 selected.add(tid)
-                await cb.answer(f"Selected {tid.upper()} ({len(selected)} total)")
+                await _safe_answer_cb(cb, f"Selected {tid.upper()} ({len(selected)} total)")
             text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
             try:
                 await cb.message.edit_text(text, reply_markup=kb)
@@ -1591,11 +1592,11 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
 
         elif action == "extselall":
             if sess.get("running"):
-                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                await _safe_answer_cb(cb, "⏳ Extraction already in progress...", show_alert=True)
                 return
             sess["expires"] = time.time() + _MTOOL_TTL
             sess["selected"] = set(sess.get("ordered_tids") or sess["tracks"].keys())
-            await cb.answer(f"Selected all {len(sess['selected'])} tracks!")
+            await _safe_answer_cb(cb, f"Selected all {len(sess['selected'])} tracks!")
             text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
             try:
                 await cb.message.edit_text(text, reply_markup=kb)
@@ -1604,11 +1605,11 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
 
         elif action == "extclr":
             if sess.get("running"):
-                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                await _safe_answer_cb(cb, "⏳ Extraction already in progress...", show_alert=True)
                 return
             sess["expires"] = time.time() + _MTOOL_TTL
             sess["selected"] = set()
-            await cb.answer("Cleared selection.")
+            await _safe_answer_cb(cb, "Cleared selection.")
             text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
             try:
                 await cb.message.edit_text(text, reply_markup=kb)
@@ -1617,17 +1618,17 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
 
         elif action == "extselaud":
             if sess.get("running"):
-                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                await _safe_answer_cb(cb, "⏳ Extraction already in progress...", show_alert=True)
                 return
             sess["expires"] = time.time() + _MTOOL_TTL
             selected = sess.setdefault("selected", set())
             aud_tids = {tid for tid, t in sess["tracks"].items() if t["kind"] == "audio"}
             if aud_tids and aud_tids.issubset(selected):
                 selected -= aud_tids
-                await cb.answer("Deselected all audio tracks.")
+                await _safe_answer_cb(cb, "Deselected all audio tracks.")
             else:
                 selected |= aud_tids
-                await cb.answer(f"Selected all {len(aud_tids)} audio tracks!")
+                await _safe_answer_cb(cb, f"Selected all {len(aud_tids)} audio tracks!")
             text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
             try:
                 await cb.message.edit_text(text, reply_markup=kb)
@@ -1636,17 +1637,17 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
 
         elif action == "extselsub":
             if sess.get("running"):
-                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                await _safe_answer_cb(cb, "⏳ Extraction already in progress...", show_alert=True)
                 return
             sess["expires"] = time.time() + _MTOOL_TTL
             selected = sess.setdefault("selected", set())
             sub_tids = {tid for tid, t in sess["tracks"].items() if t["kind"] == "subtitle"}
             if sub_tids and sub_tids.issubset(selected):
                 selected -= sub_tids
-                await cb.answer("Deselected all subtitle tracks.")
+                await _safe_answer_cb(cb, "Deselected all subtitle tracks.")
             else:
                 selected |= sub_tids
-                await cb.answer(f"Selected all {len(sub_tids)} subtitle tracks!")
+                await _safe_answer_cb(cb, f"Selected all {len(sub_tids)} subtitle tracks!")
             text, kb = _render_extract_page(token, sess, page=sess.get("page", 0))
             try:
                 await cb.message.edit_text(text, reply_markup=kb)
@@ -1655,12 +1656,12 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
 
         elif action == "extpage":
             if sess.get("running"):
-                await cb.answer("⏳ Extraction already in progress...", show_alert=True)
+                await _safe_answer_cb(cb, "⏳ Extraction already in progress...", show_alert=True)
                 return
             sess["expires"] = time.time() + _MTOOL_TTL
             page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
             text, kb = _render_extract_page(token, sess, page=page)
-            await cb.answer()
+            await _safe_answer_cb(cb)
             try:
                 await cb.message.edit_text(text, reply_markup=kb)
             except Exception:
@@ -1668,35 +1669,35 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
 
         elif action == "extdone":
             if sess.get("running"):
-                await cb.answer("⏳ Extraction already running...", show_alert=True)
+                await _safe_answer_cb(cb, "⏳ Extraction already running...", show_alert=True)
                 return
             ordered = sess.get("ordered_tids") or list(sess["tracks"].keys())
             selected = sess.get("selected") or set()
             chosen_tids = [tid for tid in ordered if tid in selected and tid in sess["tracks"]]
             if not chosen_tids:
-                await cb.answer("⚠️ Select at least 1 track (or tap Select All) first!", show_alert=True)
+                await _safe_answer_cb(cb, "⚠️ Select at least 1 track (or tap Select All) first!", show_alert=True)
                 return
             sess["running"] = True
-            await cb.answer(f"🚀 Extracting {len(chosen_tids)} track(s) losslessly (zero encode)...")
+            await _safe_answer_cb(cb, f"🚀 Extracting {len(chosen_tids)} track(s) losslessly (zero encode)...")
             await _extract_selected_tracks(cb.message, token, sess, chosen_tids, target_uid=cb.from_user.id)
 
         elif action == "extallsub":
             if sess.get("running"):
-                await cb.answer("⏳ Extraction already running...", show_alert=True)
+                await _safe_answer_cb(cb, "⏳ Extraction already running...", show_alert=True)
                 return
             ordered = sess.get("ordered_tids") or list(sess["tracks"].keys())
             sub_tids = [tid for tid in ordered if sess["tracks"].get(tid, {}).get("kind") == "subtitle"]
             if not sub_tids:
-                await cb.answer("No subtitles available.", show_alert=True)
+                await _safe_answer_cb(cb, "No subtitles available.", show_alert=True)
                 return
             sess["running"] = True
-            await cb.answer(f"🚀 Extracting {len(sub_tids)} subtitle track(s) losslessly...")
+            await _safe_answer_cb(cb, f"🚀 Extracting {len(sub_tids)} subtitle track(s) losslessly...")
             await _extract_selected_tracks(cb.message, token, sess, sub_tids, target_uid=cb.from_user.id)
 
     except Exception as e:
         LOGGER.error(f"Media tools callback error ({action}): {e}")
         try:
-            await cb.answer(f"Error: {str(e)[:120]}", show_alert=True)
+            await _safe_answer_cb(cb, f"Error: {str(e)[:120]}", show_alert=True)
         except Exception:
             pass
 
@@ -3502,16 +3503,21 @@ async def addaudio_command(client: Client, message: Message):
     }
 
 
+@app.on_message(filters.command(["done", "cancel"]), group=0)
+async def trim_done_cancel_command(client: Client, message: Message):
+    try:
+        await handle_trim_rename_text(message)
+    except Exception as e:
+        LOGGER.error(f"Trim /done /cancel handler error: {e}")
+
+
 @app.on_message(filters.incoming, group=1)
 async def trim_rename_text_listener(client: Client, message: Message):
-    consumed = False
     try:
-        consumed = await handle_trim_rename_text(message)
+        await handle_trim_rename_text(message)
     except Exception as e:
         LOGGER.error(f"Trim rename text listener error: {e}")
-    if consumed:
-        raise StopPropagation
-
+    
 
 @app.on_message(filters.incoming, group=4)
 async def media_tools_collector(client: Client, message: Message):

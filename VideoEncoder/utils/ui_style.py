@@ -662,15 +662,14 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
             try:
                 return await orig_answer_cb(callback_query_id, text=text, show_alert=show_alert, *args, **kwargs)
             except Exception as cb_err:
-                if not args and not kwargs:
-                    ok = await bot_api_answer_callback_query(
-                        bot_token,
-                        str(callback_query_id),
-                        text=text,
-                        show_alert=bool(show_alert),
-                    )
-                    if ok:
-                        return True
+                ok = await bot_api_answer_callback_query(
+                    bot_token,
+                    str(callback_query_id),
+                    text=text,
+                    show_alert=bool(show_alert),
+                )
+                if ok:
+                    return True
                 raise cb_err
 
         client.answer_callback_query = types.MethodType(_answer_cb, client)

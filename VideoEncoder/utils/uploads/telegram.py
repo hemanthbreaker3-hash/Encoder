@@ -813,3 +813,34 @@ async def _upload_large_via_user_session(
             LOGGER.warning(f"Could not copy >2GB upload to extra channel {extra_ch}: {e}")
 
     return (user_copy.link if user_copy else None) or uploaded.link
+
+
+async def upload_via_user_session(
+    message,
+    msg,
+    new_file,
+    caption,
+    c_time,
+    thumb=None,
+    duration=0,
+    width=0,
+    height=0,
+    parse_mode=enums.ParseMode.DISABLED,
+    as_doc=False,
+    progress_callback=None,
+):
+    """Public wrapper around _upload_large_via_user_session for media tools and large files."""
+    return await _upload_large_via_user_session(
+        message=message,
+        msg=msg,
+        new_file=new_file,
+        caption=caption,
+        c_time=c_time,
+        thumb=thumb,
+        duration=duration,
+        width=width,
+        height=height,
+        parse_mode=parse_mode,
+        as_doc=as_doc,
+        progress_callback=progress_callback,
+    )

@@ -21,7 +21,7 @@ from .ui_style import (
     sc,
 )
 
-# Active pre-upload trim rename & selector sessions keyed by (chat_id, user_id)
+# Active pre-upload trim rename sessions keyed by (chat_id, user_id)
 _TRIM_RENAME_SESSIONS: Dict[Tuple[int, int], dict] = {}
 _TRIM_RENAME_BY_TOKEN: Dict[str, Tuple[int, int]] = {}
 
@@ -33,6 +33,8 @@ _TRIM_RANGE_BY_TOKEN: Dict[str, Tuple[int, int]] = {}
 _SERIAL_LINE_RE = re.compile(r"^\s*#?(\d+)\s*(?:[.)\-:]|\s+-\s+|\s+)\s*(.+?)\s*$")
 _VALID_EXT_RE = re.compile(r"^\.[a-zA-Z0-9]{2,5}$")
 _VIDEO_REMUX_EXTS = {".mkv", ".mp4", ".mov", ".m4v", ".ts", ".webm"}
+_DONE_CMD_RE = re.compile(r"^/done(?:@[A-Za-z0-9_]+)?(?:\s|$)", re.IGNORECASE)
+_CANCEL_CMD_RE = re.compile(r"^/cancel(?:@[A-Za-z0-9_]+)?(?:\s|$)", re.IGNORECASE)
 
 
 def _humanbytes(size: int) -> str:
@@ -122,7 +124,6 @@ async def _safe_edit_or_send(
                 if attempt == 0:
                     continue
             except Exception as e:
-                # Direct Official Telegram Bot API retry before giving up on editing
                 if chat_id and getattr(panel, "id", None) and bot_token:
                     try:
                         api_msg = await bot_api_edit_message_text(
@@ -217,7 +218,7 @@ def _render_trim_range_panel(sess: dict) -> Tuple[str, InlineKeyboardMarkup]:
         "│ ▸ <code>00:01:00-00:02:30</code>",
         "│ ▸ <code>00:01:00:500-00:02:30:250</code>",
         "│ ▸ <code>00:01:00-00:02:00, 00:05:00-00:06:30</code>",
-        f"│ ▸ {sc('Or send')} <code>00:01:00-end</code> {sc('(reply to this message in groups)')}",
+        f"│ ▸ {sc('Or send')} <code>00:01:00-end</code> • {sc('Send')} /done {sc('to start trim or')} /cancel {sc('to cancel')}",
         f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
     ])
 
@@ -307,117 +308,64 @@ async def prompt_trim_ranges_input(
 
 
 # =====================================================================
-# 2. Pre-Upload Trimmed Clips Selector & Rename/Edit Menu
+# 2. Pre-Upload Trimmed Clips Menu (NO BUTTONS — Serial Rename + /done)
 # =====================================================================
 
-def _render_trim_rename_panel(sess: dict) -> Tuple[str, InlineKeyboardMarkup]:
+def _render_trim_rename_panel(sess: dict) -> str:
+    """
+    Render clean button-free Trimmed Clips Menu:
+      - Lists all clips with serial numbers (1., 2., 3., ...)
+      - Replaces old names live when user sends serial-numbered renames
+      - Instructs user to send /done to start uploading (or /cancel to cancel)
+    """
     clips = sess["clips"]
-    token = sess["token"]
     total = len(clips)
-    selected = sess.setdefault("selected", set(range(1, total + 1)))
-    per_page = 6
-    total_pages = max(1, (total + per_page - 1) // per_page)
-    page = max(0, min(int(sess.get("page", 0)), total_pages - 1))
-    sess["page"] = page
-    awaiting_idx = sess.get("awaiting_clip_idx")
     notice = sess.get("last_notice") or ""
+    renamed_cnt = sum(1 for cl in clips if cl["name"] != cl["default_name"])
 
-    start_i = page * per_page
-    chunk = clips[start_i : start_i + per_page]
-    page_hdr = f" ({sc('Page')} {page + 1}/{total_pages})" if total_pages > 1 else ""
-    sel_count = sum(1 for i in range(1, total + 1) if i in selected)
-
+    hdr_suffix = f" ({renamed_cnt}/{total} RENAMED)" if renamed_cnt > 0 else f" ({total} READY)"
     lines = [
-        f"╭── {bsc(f'✂️ {BOT_NAME} • TRIMMED CLIPS ({sel_count}/{total} SELECTED)')}{page_hdr}",
+        f"╭── {bsc(f'✂️ {BOT_NAME} • TRIMMED CLIPS{hdr_suffix}')}",
     ]
-    for idx, cl in enumerate(chunk, start=start_i + 1):
+
+    # Keep total message comfortably under Telegram's 4096-char limit
+    max_lines_budget = 3400
+    cur_len = len(lines[0])
+    shown = 0
+    for idx, cl in enumerate(clips, start=1):
         sz_s = _humanbytes(cl.get("size", 0))
         rng_s = cl.get("range_lbl") or ""
         meta = f" (<code>{html.escape(rng_s)}</code> • <code>{sz_s}</code>)" if rng_s else f" (<code>{sz_s}</code>)"
-        sel_mark = "✅" if idx in selected else "⬜"
-        renamed_mark = " ✏️" if cl["name"] != cl["default_name"] else ""
-        active_mark = " 👉" if awaiting_idx == idx else ""
-        disp_nm = cl["name"] if len(cl["name"]) <= 55 else (cl["name"][:52] + "...")
-        lines.append(f"│ {sel_mark}{active_mark} <code>{idx}.</code> <code>{html.escape(disp_nm)}</code>{renamed_mark}{meta}")
+        renamed_mark = " ✅" if cl["name"] != cl["default_name"] else ""
+        disp_nm = cl["name"] if len(cl["name"]) <= 58 else (cl["name"][:55] + "...")
+        row_line = f"│ <code>{idx}.</code> <code>{html.escape(disp_nm)}</code>{renamed_mark}{meta}"
+        if cur_len + len(row_line) > max_lines_budget and shown < total:
+            lines.append(f"│ <i>... +{total - shown} {sc('more clip(s) — still renamable by serial number')}</i>")
+            break
+        lines.append(row_line)
+        cur_len += len(row_line) + 1
+        shown += 1
 
     if notice:
-        lines.append(f"│ 💬 <i>{html.escape(notice)}</i>")
+        lines.append("│")
+        lines.append(f"│ ✅ <b>{html.escape(notice)}</b>")
 
-    lines.append("│")
-    if awaiting_idx is not None and 1 <= awaiting_idx <= total:
-        cur_nm = clips[awaiting_idx - 1]["name"]
-        lines.extend([
-            f"│ ✏️ {bsc(f'EDITING CLIP #{awaiting_idx}')}: <code>{html.escape(cur_nm[:45])}</code>",
-            f"│ ▸ {sc('Send the new filename now (extension optional, e.g. .mp4 / .mkv).')}",
-            f"│ ▸ <i>{sc('In groups, reply directly to this message.')}</i>",
-        ])
-    else:
-        lines.extend([
-            f"│ ▸ {sc('Tap ✅/⬜ to select clips • Tap ✏️ to edit a clip name • Or send:')}",
-            "│ <code>1. Episode 01.mkv</code>",
-            "│ <code>2. Episode 02.mp4</code>",
-            f"│ <i>{sc('3 clips upload simultaneously • Tap Upload Selected when ready.')}</i>",
-        ])
-    lines.append(f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>")
-
-    rows = []
-    # Per-clip Selector + Rename/Edit buttons (2 clean buttons per clip row)
-    for idx, cl in enumerate(chunk, start=start_i + 1):
-        is_sel = idx in selected
-        is_active = awaiting_idx == idx
-        short_nm = cl["name"][:14] + ("…" if len(cl["name"]) > 14 else "")
-        sel_lbl = f"{'✅' if is_sel else '⬜'} #{idx} {short_nm}"
-        ren_lbl = f"👉 Editing #{idx}" if is_active else f"✏️ Edit #{idx}"
-        rows.append([
-            btn(sel_lbl, callback_data=f"mtool:trimsel:{token}:{idx}", style="success" if is_sel else "primary"),
-            btn(ren_lbl, callback_data=f"mtool:trimedit:{token}:{idx}", style="success" if is_active else "primary"),
-        ])
-
-    if awaiting_idx is not None and 1 <= awaiting_idx <= total:
-        rows.append([
-            btn(f"↩️ Cancel Edit #{awaiting_idx}", callback_data=f"mtool:trimeditclr:{token}", style="danger"),
-        ])
-
-    if total_pages > 1:
-        nav = []
-        if page > 0:
-            nav.append(btn("⬅️ Prev", callback_data=f"mtool:trimpage:{token}:{page - 1}", style="primary"))
-        nav.append(btn(f"📄 {page + 1}/{total_pages}", callback_data="mtool:noop:0"))
-        if page + 1 < total_pages:
-            nav.append(btn("Next ➡️", callback_data=f"mtool:trimpage:{token}:{page + 1}", style="primary"))
-        rows.append(nav)
-
-    # Select All / Deselect All + Reset Names
-    if total > 1:
-        if sel_count >= total:
-            sel_all_btn = btn("⬜ Deselect All", callback_data=f"mtool:trimselclr:{token}", style="danger")
-        else:
-            sel_all_btn = btn(f"✅ Select All ({total})", callback_data=f"mtool:trimselall:{token}", style="primary")
-        rows.append([
-            sel_all_btn,
-            btn("🔄 Reset Names", callback_data=f"mtool:trimrst:{token}", style="primary"),
-        ])
-    else:
-        rows.append([
-            btn("🔄 Reset Name", callback_data=f"mtool:trimrst:{token}", style="primary"),
-        ])
-
-    up_lbl = (
-        f"🚀 Upload Selected ({sel_count}/{total} Clip{'s' if sel_count != 1 else ''})"
-        if sel_count > 0
-        else "🚀 Select Clips to Upload"
-    )
-    rows.append([
-        btn(up_lbl, callback_data=f"mtool:trimup:{token}", style="success"),
-        btn("✖️ Cancel", callback_data=f"mtool:trimcancel:{token}", style="danger"),
+    lines.extend([
+        "│",
+        f"│ ✏️ {sc('Send new names with serial numbers (extension optional):')}",
+        "│ <code>1. Episode 01.mkv</code>",
+        "│ <code>2. Episode 02.mp4</code>",
+        f"│ ▸ {sc('Send')} /done {sc('to start uploading with these names')}",
+        f"│ ▸ {sc('Send')} /cancel {sc('to cancel trim upload')}",
+        f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
     ])
-    return "\n".join(lines), InlineKeyboardMarkup(rows)
+    return "\n".join(lines)
 
 
 async def _safe_edit_panel(sess: dict, fallback_msg: Optional[Message] = None) -> bool:
-    """Update the trim rename menu message cleanly."""
-    text, kb = _render_trim_rename_panel(sess)
-    return await _safe_edit_or_send(sess, text, kb, fallback_msg=fallback_msg)
+    """Update the button-free trim menu message cleanly."""
+    text = _render_trim_rename_panel(sess)
+    return await _safe_edit_or_send(sess, text, kb=None, fallback_msg=fallback_msg)
 
 
 async def prompt_trim_rename_before_upload(
@@ -428,11 +376,11 @@ async def prompt_trim_rename_before_upload(
     panel_ref: Optional[dict] = None,
 ) -> Optional[List[dict]]:
     """
-    Display all trimmed clips in exact serial order (1..N) with interactive selector & rename/edit buttons
-    plus bulk serial text rename before uploading begins.
-
-    Returns the ordered list of selected clip dicts on upload confirmation/timeout, or None if cancelled.
-    If `panel_ref` dict is provided, `panel_ref["msg"]` is updated with the final active menu message.
+    Display all trimmed clips in exact serial order (1..N) with NO buttons.
+    User sends serial-numbered renames (e.g. '1. Ep 01.mkv\\n2. Ep 02.mp4'); bot replaces
+    old names and refreshes the menu showing all updated names.
+    When user sends /done, upload starts immediately with those names.
+    When user sends /cancel, upload is cancelled.
     """
     if not clips or not origin_msg or not origin_msg.chat:
         return clips
@@ -460,20 +408,17 @@ async def prompt_trim_rename_before_upload(
         "chat_id": origin_msg.chat.id,
         "thread_id": getattr(origin_msg, "message_thread_id", None),
         "clips": clips,
-        "selected": set(range(1, len(clips) + 1)),
         "origin_msg": origin_msg,
         "panel_msg": status_msg,
         "event": ev,
         "lock": asyncio.Lock(),
         "action": "upload",
-        "page": 0,
-        "awaiting_clip_idx": None,
         "last_notice": "",
         "expires": time.time() + timeout,
     }
     _TRIM_RENAME_SESSIONS[key] = sess
     _TRIM_RENAME_BY_TOKEN[token] = key
-    LOGGER.info(f"Trim menu opened: token={token} key={key} clips={len(clips)}")
+    LOGGER.info(f"Trim rename menu (no buttons) opened: token={token} key={key} clips={len(clips)}")
 
     await _safe_edit_panel(sess, fallback_msg=origin_msg)
 
@@ -496,19 +441,7 @@ async def prompt_trim_rename_before_upload(
     if sess.get("action") == "cancel":
         return None
 
-    selected_idxs = sess.get("selected") or set(range(1, len(clips) + 1))
-    chosen = []
-    for idx, cl in enumerate(sess["clips"], start=1):
-        if idx in selected_idxs:
-            chosen.append(cl)
-        else:
-            p = cl.get("path")
-            if p and os.path.isfile(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-    return chosen if chosen else None
+    return list(sess["clips"])
 
 
 def _find_active_session(store: Dict[Tuple[int, int], dict], message: Message) -> Optional[dict]:
@@ -529,9 +462,9 @@ def _find_active_session(store: Dict[Tuple[int, int], dict], message: Message) -
 
 async def handle_trim_rename_text(message: Message) -> bool:
     """
-    Consume a user's text input for either:
+    Consume a user's text input or /done /cancel command for either:
       1. Active interactive trim-range input menu (/trim or /dl -trim without timestamps), OR
-      2. Active pre-upload trim rename/edit menu (targeted clip, numbered batch, or line-by-line).
+      2. Active pre-upload trim rename menu (serial-numbered renames, /done to upload, /cancel to cancel).
     Returns True if consumed, False otherwise.
     """
     if not message or not message.chat:
@@ -539,7 +472,14 @@ async def handle_trim_rename_text(message: Message) -> bool:
     if message.from_user and getattr(message.from_user, "is_bot", False):
         return False
     raw_text = (message.text or message.caption or "").strip()
-    if not raw_text or raw_text.startswith("/"):
+    if not raw_text:
+        return False
+
+    is_done_cmd = bool(_DONE_CMD_RE.match(raw_text))
+    is_cancel_cmd = bool(_CANCEL_CMD_RE.match(raw_text))
+
+    # Ignore unrelated slash commands
+    if raw_text.startswith("/") and not (is_done_cmd or is_cancel_cmd):
         return False
 
     # 1. Check interactive trim-range input session first
@@ -550,6 +490,25 @@ async def handle_trim_rename_text(message: Message) -> bool:
             _TRIM_RANGE_BY_TOKEN.pop(rsess.get("token", ""), None)
         else:
             async with rsess["lock"]:
+                if is_cancel_cmd:
+                    rsess["action"] = "cancel"
+                    await _safe_edit_or_send(rsess, f"✖️ {bsc(f'{BOT_NAME} • TRIM CANCELLED.')}", None)
+                    await _safe_delete_msg(message)
+                    rsess["event"].set()
+                    return True
+                if is_done_cmd:
+                    if not rsess["ranges"]:
+                        rsess["last_notice"] = "Send at least 1 timestamp range before /done!"
+                        rsess["expires"] = time.time() + 240
+                        text, kb = _render_trim_range_panel(rsess)
+                        await _safe_edit_or_send(rsess, text, kb, fallback_msg=message)
+                        await _safe_delete_msg(message)
+                        return True
+                    rsess["action"] = "go"
+                    await _safe_delete_msg(message)
+                    rsess["event"].set()
+                    return True
+
                 parsed_ranges = parse_trim_ranges_from_str(raw_text)
                 if not parsed_ranges:
                     rsess["last_notice"] = "Invalid timestamp format! Try: 00:01:00-00:02:30"
@@ -559,7 +518,7 @@ async def handle_trim_rename_text(message: Message) -> bool:
                     await _safe_delete_msg(message)
                     return True
                 rsess["ranges"].extend(parsed_ranges)
-                rsess["last_notice"] = f"Added {len(parsed_ranges)} range(s)! Send more or tap Start Trim."
+                rsess["last_notice"] = f"Added {len(parsed_ranges)} range(s)! Send more or /done to start trim."
                 rsess["expires"] = time.time() + 240
                 text, kb = _render_trim_range_panel(rsess)
                 edited = await _safe_edit_or_send(rsess, text, kb, fallback_msg=message)
@@ -567,7 +526,7 @@ async def handle_trim_rename_text(message: Message) -> bool:
                     await _safe_delete_msg(message)
                 return True
 
-    # 2. Check pre-upload trim rename/edit session
+    # 2. Check pre-upload trim rename session
     sess = _find_active_session(_TRIM_RENAME_SESSIONS, message)
     if not sess:
         return False
@@ -576,73 +535,82 @@ async def handle_trim_rename_text(message: Message) -> bool:
         _TRIM_RENAME_BY_TOKEN.pop(sess.get("token", ""), None)
         return False
 
-    raw_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
-    if not raw_lines:
-        return False
-
     async with sess["lock"]:
+        # /done -> start uploading immediately with the updated names!
+        if is_done_cmd:
+            total = len(sess["clips"])
+            sess["action"] = "upload"
+            await _safe_delete_msg(message)
+            await _safe_edit_or_send(
+                sess,
+                f"🚀 {bsc(f'{BOT_NAME} • STARTING UPLOAD OF {total} CLIP(S)...')}",
+                None,
+            )
+            sess["event"].set()
+            return True
+
+        # /cancel -> cancel trim upload cleanly
+        if is_cancel_cmd:
+            sess["action"] = "cancel"
+            await _safe_delete_msg(message)
+            await _safe_edit_or_send(
+                sess,
+                f"✖️ {bsc(f'{BOT_NAME} • TRIM UPLOAD CANCELLED.')}",
+                None,
+            )
+            sess["event"].set()
+            return True
+
+        raw_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        if not raw_lines:
+            return False
+
         clips = sess["clips"]
         total = len(clips)
         updated = 0
-        awaiting_idx = sess.get("awaiting_clip_idx")
-        notice = ""
+        updated_nums: List[int] = []
 
-        # Priority 1: User explicitly tapped "✏️ Edit #N" and sent a single-line name -> ALWAYS rename #N
-        # (even if the filename starts with a number like "1 Piece.mkv" or "2 Fast.mp4"!)
-        if awaiting_idx is not None and 1 <= awaiting_idx <= total and len(raw_lines) == 1:
-            cl = clips[awaiting_idx - 1]
-            orig_ext = os.path.splitext(cl["default_name"])[1] or ".mkv"
-            new_name = _sanitize_trim_name(raw_lines[0], orig_ext)
-            if new_name:
-                cl["name"] = new_name
-                updated = 1
-                notice = f"Renamed #{awaiting_idx} → {new_name[:42]}"
-            else:
-                notice = f"Invalid filename for Clip #{awaiting_idx}."
-            sess["awaiting_clip_idx"] = None
+        numbered_matches = []
+        for ln in raw_lines:
+            m = _SERIAL_LINE_RE.match(ln)
+            if m:
+                serial_no = int(m.group(1))
+                if 1 <= serial_no <= total:
+                    numbered_matches.append((serial_no, m.group(2).strip()))
+
+        if numbered_matches:
+            for serial_no, raw_name in numbered_matches:
+                cl = clips[serial_no - 1]
+                orig_ext = os.path.splitext(cl["default_name"])[1] or ".mkv"
+                new_name = _sanitize_trim_name(raw_name, orig_ext)
+                if new_name:
+                    cl["name"] = new_name
+                    updated += 1
+                    if serial_no not in updated_nums:
+                        updated_nums.append(serial_no)
         else:
-            numbered_matches = []
-            for ln in raw_lines:
-                m = _SERIAL_LINE_RE.match(ln)
-                if m:
-                    serial_no = int(m.group(1))
-                    if 1 <= serial_no <= total:
-                        numbered_matches.append((serial_no, m.group(2).strip()))
+            for idx, raw_name in enumerate(raw_lines):
+                if idx >= total:
+                    break
+                cl = clips[idx]
+                orig_ext = os.path.splitext(cl["default_name"])[1] or ".mkv"
+                new_name = _sanitize_trim_name(raw_name, orig_ext)
+                if new_name:
+                    cl["name"] = new_name
+                    updated += 1
+                    updated_nums.append(idx + 1)
 
-            if numbered_matches:
-                for serial_no, raw_name in numbered_matches:
-                    cl = clips[serial_no - 1]
-                    orig_ext = os.path.splitext(cl["default_name"])[1] or ".mkv"
-                    new_name = _sanitize_trim_name(raw_name, orig_ext)
-                    if new_name:
-                        cl["name"] = new_name
-                        updated += 1
-                if updated == 1:
-                    s_no = numbered_matches[0][0]
-                    notice = f"Renamed #{s_no} → {clips[s_no - 1]['name'][:42]}"
-                elif updated > 1:
-                    notice = f"Renamed {updated} clip(s)!"
-                sess["awaiting_clip_idx"] = None
-            else:
-                for idx, raw_name in enumerate(raw_lines):
-                    if idx >= total:
-                        break
-                    cl = clips[idx]
-                    orig_ext = os.path.splitext(cl["default_name"])[1] or ".mkv"
-                    new_name = _sanitize_trim_name(raw_name, orig_ext)
-                    if new_name:
-                        cl["name"] = new_name
-                        updated += 1
-                if updated == 1:
-                    notice = f"Renamed #1 → {clips[0]['name'][:42]}"
-                elif updated > 1:
-                    notice = f"Renamed {updated} clip(s)!"
-                sess["awaiting_clip_idx"] = None
-
-        if updated <= 0 and not notice:
+        if updated <= 0:
             return False
 
-        sess["last_notice"] = notice
+        if updated == total:
+            sess["last_notice"] = f"Received all {updated}/{total} names! Send /done to start uploading."
+        elif updated == 1:
+            n_i = updated_nums[0]
+            sess["last_notice"] = f"Received #{n_i} → {clips[n_i - 1]['name'][:40]}! Send more or /done."
+        else:
+            sess["last_notice"] = f"Received {updated} name(s) (old names replaced)! Send more or /done."
+
         sess["expires"] = time.time() + 300
         edited = await _safe_edit_panel(sess, fallback_msg=message)
         if edited:
@@ -651,9 +619,8 @@ async def handle_trim_rename_text(message: Message) -> bool:
 
 
 async def handle_trim_rename_callback(cb: CallbackQuery, action: str, token: str):
-    """Handle all `mtool:trim*` callbacks for both trim-range input and clip rename/selector menus."""
+    """Handle interactive trim-range input callbacks (`mtool:trimr*`)."""
     try:
-        # 1. Interactive trim-range input menu callbacks
         if action in ("trimrgo", "trimrundo", "trimrclr", "trimrcancel"):
             rkey = _TRIM_RANGE_BY_TOKEN.get(token)
             rsess = _TRIM_RANGE_SESSIONS.get(rkey) if rkey else None
@@ -705,134 +672,7 @@ async def handle_trim_rename_callback(cb: CallbackQuery, action: str, token: str
                     rsess["event"].set()
                     return
 
-        # 2. Pre-upload trim rename/selector menu callbacks
-        key = _TRIM_RENAME_BY_TOKEN.get(token)
-        sess = _TRIM_RENAME_SESSIONS.get(key) if key else None
-        if not sess or sess.get("token") != token:
-            await _safe_answer_cb(cb, "⏳ Trim menu session expired.", show_alert=True)
-            return
-        if cb.from_user and cb.from_user.id != sess["uid"]:
-            await _safe_answer_cb(cb, "Only the requester can control this trim menu.", show_alert=True)
-            return
-
-        async with sess["lock"]:
-            if getattr(cb, "message", None) is not None:
-                sess["panel_msg"] = cb.message
-
-            total = len(sess["clips"])
-            selected = sess.setdefault("selected", set(range(1, total + 1)))
-
-            if action == "trimup":
-                sel_cnt = sum(1 for i in range(1, total + 1) if i in selected)
-                if sel_cnt <= 0:
-                    await _safe_answer_cb(cb, "⚠️ Select at least 1 clip first (or tap Select All)!", show_alert=True)
-                    return
-                sess["action"] = "upload"
-                sess["awaiting_clip_idx"] = None
-                await _safe_answer_cb(cb, f"🚀 Uploading {sel_cnt} clip(s) — 3 simultaneously!")
-                await _safe_edit_or_send(
-                    sess,
-                    f"🚀 {bsc(f'{BOT_NAME} • PREPARING {sel_cnt} CLIPS FOR 3X PARALLEL UPLOAD...')}",
-                    None,
-                )
-                sess["event"].set()
-                return
-
-            if action == "trimcancel":
-                sess["action"] = "cancel"
-                sess["awaiting_clip_idx"] = None
-                await _safe_answer_cb(cb, "✖️ Trim upload cancelled.")
-                await _safe_edit_or_send(
-                    sess,
-                    f"✖️ {bsc(f'{BOT_NAME} • TRIM UPLOAD CANCELLED.')}",
-                    None,
-                )
-                sess["event"].set()
-                return
-
-            if action == "trimsel":
-                data_str = cb.data.decode("utf-8", errors="ignore") if isinstance(cb.data, bytes) else str(cb.data or "")
-                parts = data_str.split(":")
-                clip_idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-                if 1 <= clip_idx <= total:
-                    if clip_idx in selected:
-                        selected.remove(clip_idx)
-                        sess["last_notice"] = f"Deselected Clip #{clip_idx} ({len(selected)}/{total})"
-                        await _safe_answer_cb(cb, f"⬜ Deselected Clip #{clip_idx} ({len(selected)}/{total})")
-                    else:
-                        selected.add(clip_idx)
-                        sess["last_notice"] = f"Selected Clip #{clip_idx} ({len(selected)}/{total})"
-                        await _safe_answer_cb(cb, f"✅ Selected Clip #{clip_idx} ({len(selected)}/{total})")
-                    sess["expires"] = time.time() + 300
-                    await _safe_edit_panel(sess)
-                else:
-                    await _safe_answer_cb(cb, "Clip not found.", show_alert=True)
-                return
-
-            if action == "trimselall":
-                sess["selected"] = set(range(1, total + 1))
-                sess["last_notice"] = f"Selected all {total} clips."
-                sess["expires"] = time.time() + 300
-                await _safe_answer_cb(cb, f"✅ Selected all {total} clips!")
-                await _safe_edit_panel(sess)
-                return
-
-            if action == "trimselclr":
-                sess["selected"] = set()
-                sess["last_notice"] = "Deselected all clips."
-                sess["expires"] = time.time() + 300
-                await _safe_answer_cb(cb, "⬜ Deselected all clips.")
-                await _safe_edit_panel(sess)
-                return
-
-            if action == "trimedit":
-                data_str = cb.data.decode("utf-8", errors="ignore") if isinstance(cb.data, bytes) else str(cb.data or "")
-                parts = data_str.split(":")
-                clip_idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-                if 1 <= clip_idx <= total:
-                    if sess.get("awaiting_clip_idx") == clip_idx:
-                        sess["awaiting_clip_idx"] = None
-                        sess["last_notice"] = f"Cancelled edit for Clip #{clip_idx}."
-                        await _safe_answer_cb(cb, f"Cancelled edit for Clip #{clip_idx}.")
-                    else:
-                        sess["awaiting_clip_idx"] = clip_idx
-                        sess["last_notice"] = ""
-                        await _safe_answer_cb(cb, f"✏️ Send new name for Clip #{clip_idx} now (extension optional).")
-                    sess["expires"] = time.time() + 300
-                    await _safe_edit_panel(sess)
-                else:
-                    await _safe_answer_cb(cb, "Clip not found.", show_alert=True)
-                return
-
-            if action == "trimeditclr":
-                sess["awaiting_clip_idx"] = None
-                sess["last_notice"] = "Edit mode cancelled."
-                sess["expires"] = time.time() + 300
-                await _safe_answer_cb(cb, "↩️ Edit mode cancelled.")
-                await _safe_edit_panel(sess)
-                return
-
-            if action == "trimrst":
-                for cl in sess["clips"]:
-                    cl["name"] = cl["default_name"]
-                sess["awaiting_clip_idx"] = None
-                sess["last_notice"] = "Names reset to defaults."
-                sess["expires"] = time.time() + 300
-                await _safe_answer_cb(cb, "🔄 Names reset to defaults.")
-                await _safe_edit_panel(sess)
-                return
-
-            if action == "trimpage":
-                data_str = cb.data.decode("utf-8", errors="ignore") if isinstance(cb.data, bytes) else str(cb.data or "")
-                parts = data_str.split(":")
-                new_page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-                sess["page"] = new_page
-                sess["expires"] = time.time() + 300
-                await _safe_answer_cb(cb)
-                await _safe_edit_panel(sess)
-                return
-
-            await _safe_answer_cb(cb)
+        await _safe_answer_cb(cb, "⏳ Trim menu session expired.", show_alert=True)
     except Exception as e:
         LOGGER.error(f"Trim callback error ({action}): {e}")
         await _safe_answer_cb(cb, f"Error: {str(e)[:120]}", show_alert=True)

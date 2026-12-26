@@ -419,7 +419,7 @@ async def encode(
             if os.path.isfile(output_filepath):
                 try: os.remove(output_filepath)
                 except OSError: pass
-            _set_last_encode_error(copy_err[-300:] if copy_err else "FFmpeg lossless trim failed.")
+            LAST_ENCODE_ERROR = _extract_ffmpeg_error(copy_err, rc) if copy_err else "FFmpeg lossless trim failed."
             LOGGER.warning(f"Lossless trim failed (rc={rc}): {copy_err[-300:]}")
             return None
         import shutil
