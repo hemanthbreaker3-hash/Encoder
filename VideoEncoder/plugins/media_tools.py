@@ -270,7 +270,7 @@ async def _stream_tg_head_for_probe(client: Client, media_msg: Message, workdir:
 
     true_size = 0
     true_dur = 0
-    for attr in ("video", "document", "audio", "animation"):
+    for attr in ("video", "document", "audio", "voice", "animation"):
         obj = getattr(media_msg, attr, None)
         if obj:
             true_size = int(getattr(obj, "file_size", 0) or 0)
@@ -1672,7 +1672,7 @@ def _is_video_like(msg: Message) -> bool:
 def _is_audio_like(msg: Message) -> bool:
     if not msg:
         return False
-    if msg.audio:
+    if msg.audio or msg.voice:
         return True
     if msg.document:
         mime = (msg.document.mime_type or "").lower()
@@ -1737,7 +1737,11 @@ def _url_short_label(url: str) -> str:
 
 
 def _next_unlabeled_track_idx(msess: dict) -> int | None:
-    for idx, it in enumerate(msess["items"]):
+    items = msess["items"]
+    v_cnt = sum(1 for it in items if it.get("media_type") == "video")
+    if v_cnt < 1:
+        return None
+    for idx, it in enumerate(items):
         if it.get("media_type") in ("audio", "sub") and not it.get("lang"):
             return idx
     return None
@@ -1762,12 +1766,18 @@ def _render_merge_panel(msess: dict) -> tuple[str, InlineKeyboardMarkup]:
     v_cnt = sum(1 for it in items if it.get("media_type") == "video")
     a_cnt = sum(1 for it in items if it.get("media_type") == "audio")
     s_cnt = sum(1 for it in items if it.get("media_type") == "sub")
+    p_cnt = sum(1 for it in items if it.get("media_type") in ("archive", "gdrive"))
 
-    counts_str = f"🎬 {v_cnt}"
+    count_parts = []
+    if v_cnt or (not a_cnt and not s_cnt and not p_cnt):
+        count_parts.append(f"🎬 {v_cnt}")
     if a_cnt:
-        counts_str += f"  •  🎵 {a_cnt}"
+        count_parts.append(f"🎵 {a_cnt}")
     if s_cnt:
-        counts_str += f"  •  💬 {s_cnt}"
+        count_parts.append(f"💬 {s_cnt}")
+    if p_cnt:
+        count_parts.append(f"📦 {p_cnt}")
+    counts_str = "  •  ".join(count_parts)
 
     lines = [
         f"╭── {bsc(f'🧩 {BOT_NAME} • PRO MEDIA MERGER')}",
@@ -1789,9 +1799,16 @@ def _render_merge_panel(msess: dict) -> tuple[str, InlineKeyboardMarkup]:
         for idx, it in enumerate(chunk, start_i + 1):
             mtype = it.get("media_type", "video")
             if it["kind"] == "url":
-                badge = "🔗🎵" if mtype == "audio" else ("🔗💬" if mtype == "sub" else "🔗")
+                badge = (
+                    "📁" if mtype == "gdrive"
+                    else ("🔗📦" if mtype == "archive"
+                          else ("🔗🎵" if mtype == "audio" else ("🔗💬" if mtype == "sub" else "🔗")))
+                )
             else:
-                badge = "🎵" if mtype == "audio" else ("💬" if mtype == "sub" else "📹")
+                badge = (
+                    "📦" if mtype == "archive"
+                    else ("🎵" if mtype == "audio" else ("💬" if mtype == "sub" else "📹"))
+                )
             sz = f" (<code>{humanbytes(it['size'])}</code>)" if it.get("size", 0) > 0 else ""
             lang_s = f" [<code>{it['lang'].upper()}</code>]" if it.get("lang") else ""
             lines.append(f"│ <code>{idx:02d}.</code> {badge} {html.escape(it['name'][:40])}{lang_s}{sz}")
@@ -1811,7 +1828,8 @@ def _render_merge_panel(msess: dict) -> tuple[str, InlineKeyboardMarkup]:
         if page + 1 < total_pages:
             nav.append(btn("Next ➡️", callback_data=f"mtool:mergepage:{token}:{page + 1}", style="primary"))
         rows.append(nav)
-    if len(items) >= 2 and v_cnt >= 1:
+    can_merge = (len(items) >= 2 and (v_cnt >= 1 or a_cnt >= 2)) or (p_cnt >= 1)
+    if can_merge:
         rows.append([btn(f"🚀 Merge Now ({len(items)} Items)", callback_data=f"mtool:mergego:{token}", style="success")])
     rows.append([
         btn("📝 Output Filename", callback_data=f"mtool:mergename:{token}", style="primary"),
@@ -2123,8 +2141,11 @@ async def _handle_merge_callback(client: Client, cb: CallbackQuery, action: str,
             await cb.answer("Merge is already in progress!", show_alert=True)
             return
         v_cnt = sum(1 for it in msess["items"] if it.get("media_type") == "video")
-        if len(msess["items"]) < 2 or v_cnt < 1:
-            await cb.answer("Add at least 1 video + 1 more video/audio/subtitle!", show_alert=True)
+        a_cnt = sum(1 for it in msess["items"] if it.get("media_type") == "audio")
+        p_cnt = sum(1 for it in msess["items"] if it.get("media_type") in ("archive", "gdrive"))
+        can_merge = (len(msess["items"]) >= 2 and (v_cnt >= 1 or a_cnt >= 2)) or (p_cnt >= 1)
+        if not can_merge:
+            await cb.answer("Add 2+ videos, 2+ audios, video+audio/sub, or a ZIP/Drive pack!", show_alert=True)
             return
         if msess.get("debounce_task") and not msess["debounce_task"].done():
             msess["debounce_task"].cancel()
@@ -2638,6 +2659,7 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
     post_mode = msess.get("post_mode")
     qualities = msess.get("qualities") or [None]
     codec_ov = msess.get("codec")
+    merge_task_opts = msess.get("task_opts") or {}
     origin_msg = msess["origin_msg"]
 
     workdir = os.path.join(download_dir, f"merge_{uid}_{int(time.time())}")
@@ -3058,6 +3080,7 @@ async def media_tools_collector(client: Client, message: Message):
                     _, old_ext = os.path.splitext(msess["out_name"])
                     new_name += old_ext or ".mkv"
                 msess["out_name"] = new_name
+                msess["has_explicit_name"] = True
                 msess["awaiting_name"] = False
                 msess["expires"] = time.time() + _MTOOL_TTL
                 text, kb = _render_merge_panel(msess)
