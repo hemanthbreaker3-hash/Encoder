@@ -66,6 +66,10 @@ async def _get_task_info(task_msg):
         cmd = parts[0].lower()
         if "/dl" in cmd:
             task_type = "Telegram Encode"
+        elif cmd.startswith(("/en", "/encode")):
+            task_type = "Quick Encode"
+        elif cmd.startswith(("/cm", "/compress")):
+            task_type = "Quick Compress"
         elif "/af" in cmd:
             task_type = "Audio Remux"
         elif "/ddl" in cmd:
@@ -206,9 +210,8 @@ async def status_pages(client, query: CallbackQuery):
             await query.answer(f"Error: {e}", show_alert=True)
 
     elif cmd == "clean":
-        c = await check_chat(query.message, chat="Sudo")
         from .panel import _is_admin
-        if not c and not await _is_admin(query):
+        if not await _is_admin(query):
             await query.answer("🔒 Admin only!", show_alert=True)
             return
         delete_downloads()

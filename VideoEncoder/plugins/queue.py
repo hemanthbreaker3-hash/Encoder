@@ -56,7 +56,7 @@ def build_queue_buttons(pos):
 async def queue_answer(client, callback_query):
     pos = int(callback_query.data.split("+")[1])
     if pos == -1:
-        await callback_query.answer("No other tasks in queue.", show_alert=True)
+        await callback_query.answer(f"Queue total: {len(data)} task(s).", show_alert=False)
         return
     size = len(data)
     if size == 0:

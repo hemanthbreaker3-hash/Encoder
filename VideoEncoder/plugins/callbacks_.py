@@ -11,7 +11,7 @@ from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, log, owner, sudo
 from ..plugins.queue import queue_answer
 from ..utils.database.access_db import db
 from ..utils.settings import AudioSettings, ExtraSettings, OpenSettings, VideoSettings
-from ..utils.task_tracker import progress_buttons, render_live_progress_card
+from ..utils.task_tracker import clear_task, progress_buttons, render_live_progress_card
 from ..utils.ui_style import bsc, sc
 from ..video_utils.audio_selector import sessions
 from .start import showw_status
@@ -318,7 +318,8 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
                     except OSError:
                         pass
 
-                await cb.answer("🛑 Encoding cancelled!", show_alert=False)
+                clear_task()
+                await cb.answer("🛑 Task cancelled!", show_alert=False)
                 try:
                     await cb.message.edit_text(
                         f"╭── {bsc('🛑 PROCESS CANCELLED')}\n"

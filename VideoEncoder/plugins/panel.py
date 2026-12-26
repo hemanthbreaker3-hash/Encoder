@@ -553,7 +553,7 @@ async def panel_callbacks(client, cb: CallbackQuery):
             _panel_input_state[cid_key] = {
                 "action": "set_session",
                 "expires": time.time() + _INPUT_TIMEOUT,
-                "msg": cb.message,
+                "panel_msg": cb.message,
             }
             await cb.message.edit_text(
                 f"<b>🔑 Set User Session String (Pyrogram / cbgram v2)</b>\n\n"
@@ -857,7 +857,7 @@ async def panel_input_listener(client: Client, message: Message):
     if action != "broadcast" and message.text and message.text.startswith("/"):
         return
 
-    panel_msg = state["panel_msg"]
+    panel_msg = state.get("panel_msg") or state.get("msg")
     _panel_input_state.pop(key, None)
 
     try:
@@ -988,40 +988,63 @@ async def panel_input_listener(client: Client, message: Message):
             await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
         elif action == "set_session":
+            chat_id = message.chat.id
             has_ch, _, _ = await _has_log_or_dump_channel()
             if not has_ch:
                 try:
                     await message.delete()
                 except Exception:
                     pass
-                await message.reply_text(
+                await client.send_message(
+                    chat_id,
                     f"╭── {bsc('❌ LOG / DUMP CHANNEL NOT CONFIGURED')}\n"
                     f"│ {sc('Cannot save or use User Session until a Log Channel or Dump Channel is configured in')} <code>/panel</code> → <b>{sc('Channels & Log')}</b>.\n"
-                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
                 )
                 return
-            raw_sess = (message.text or "").strip()
+            raw_text = message.text or message.caption or ""
+            if not raw_text.strip() and message.document and (message.document.file_size or 0) <= 65536:
+                try:
+                    tmp_doc = await message.download(in_memory=True)
+                    raw_text = tmp_doc.getvalue().decode("utf-8", errors="ignore")
+                except Exception:
+                    raw_text = ""
+            raw_sess = re.sub(r"[\s`\"']+", "", raw_text)
             try:
                 await message.delete()
             except Exception:
                 pass
             if not raw_sess or len(raw_sess) < 50:
-                await message.reply_text("<b>❌ Invalid session string. Please send a valid Pyrogram/cbgram v2 session string.</b>")
+                await client.send_message(
+                    chat_id,
+                    f"╭── {bsc('❌ INVALID SESSION STRING')}\n"
+                    f"│ {sc('Please send a valid Pyrogram / cbgram v2 user session string (text or .txt file).')}\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
+                )
                 return
-            status_m = await message.reply_text("<b>🔑 Validating & starting cbgram User Session...</b>")
+            status_m = await client.send_message(chat_id, f"🔑 {bsc('VALIDATING & STARTING CBGRAM USER SESSION...')}")
             try:
                 info = await start_user_session(raw_sess)
                 await db.set_session_string(raw_sess)
                 await status_m.edit_text(
-                    f"<b>✅ User Session Saved & Active!</b>\n"
-                    f"<b>• Account:</b> {html.escape(str(info.get('name')))} (@{info.get('username') or 'none'})\n"
-                    f"<b>• Max Upload:</b> <code>{info.get('max_gb', 2)}GB</code> ({'⭐ Premium' if info.get('is_premium') else 'Standard'})\n"
-                    f"<i>Files &gt;2GB will automatically upload via this session to Log/Dump Channel and copy to User DM.</i>"
+                    f"╭── {bsc('✅ USER SESSION SAVED & ACTIVE!')}\n"
+                    f"│ ▸ {sc('Account')}: <b>{html.escape(str(info.get('name')))}</b> (@{info.get('username') or 'none'})\n"
+                    f"│ ▸ {sc('Max Upload')}: <code>{info.get('max_gb', 2)}GB</code> ({'⭐ Premium' if info.get('is_premium') else 'Standard'})\n"
+                    f"│ <i>{sc('Files >2GB will upload via this session to Log/Dump Channel and copy to User DM.')}</i>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
                 )
             except Exception as se:
-                await status_m.edit_text(f"<b>❌ Invalid Session String:</b> <code>{html.escape(str(se))}</code>")
-            text, buttons = await _render_session_panel()
-            await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+                await status_m.edit_text(
+                    f"╭── {bsc('❌ SESSION STRING FAILED')}\n"
+                    f"│ ▸ {sc('Reason')}: <code>{html.escape(str(se)[:300])}</code>\n"
+                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+                )
+            if panel_msg:
+                try:
+                    text, buttons = await _render_session_panel()
+                    await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
+                except Exception:
+                    pass
 
         elif action == "edit_wm":
             new_wm = (message.text or "").strip()
@@ -1065,4 +1088,53 @@ async def panel_input_listener(client: Client, message: Message):
             await panel_msg.edit_text(text, disable_web_page_preview=True, reply_markup=buttons)
 
     except Exception as e:
-        await message.reply_text(f"<b>❌ Panel action failed:</b> <code>{html.escape(str(e))}</code>")
+        LOGGER.error(f"Panel input listener error ({action}): {e}")
+        try:
+            await client.send_message(message.chat.id, f"<b>❌ Panel action failed:</b> <code>{html.escape(str(e))}</code>")
+        except Exception:
+            pass
+
+
+@app.on_message(filters.command("setsession"))
+async def setsession_command(client: Client, message: Message):
+    if not await _is_admin(message):
+        await message.reply_text(f"🔒 {bsc('ADMIN ONLY COMMAND.')}")
+        return
+    chat_id = message.chat.id
+    parts = (message.text or "").split(None, 1)
+    raw_sess = re.sub(r"[\s`\"']+", "", parts[1]) if len(parts) > 1 else ""
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    has_ch, _, _ = await _has_log_or_dump_channel()
+    if not has_ch:
+        await client.send_message(
+            chat_id,
+            f"╭── {bsc('❌ LOG / DUMP CHANNEL NOT CONFIGURED')}\n"
+            f"│ {sc('Configure a Log Channel or Dump Channel in')} <code>/panel</code> → <b>{sc('Channels & Log')}</b> {sc('first.')}\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>",
+        )
+        return
+    if not raw_sess or len(raw_sess) < 50:
+        await client.send_message(
+            chat_id,
+            f"⚠️ {bsc('USAGE')}: <code>/setsession YOUR_PYROGRAM_V2_SESSION_STRING</code>",
+        )
+        return
+    status_m = await client.send_message(chat_id, f"🔑 {bsc('VALIDATING & STARTING CBGRAM USER SESSION...')}")
+    try:
+        info = await start_user_session(raw_sess)
+        await db.set_session_string(raw_sess)
+        await status_m.edit_text(
+            f"╭── {bsc('✅ USER SESSION SAVED & ACTIVE!')}\n"
+            f"│ ▸ {sc('Account')}: <b>{html.escape(str(info.get('name')))}</b> (@{info.get('username') or 'none'})\n"
+            f"│ ▸ {sc('Max Upload')}: <code>{info.get('max_gb', 2)}GB</code> ({'⭐ Premium' if info.get('is_premium') else 'Standard'})\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+    except Exception as se:
+        await status_m.edit_text(
+            f"╭── {bsc('❌ SESSION STRING FAILED')}\n"
+            f"│ ▸ {sc('Reason')}: <code>{html.escape(str(se)[:300])}</code>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )

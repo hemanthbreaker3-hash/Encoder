@@ -350,6 +350,23 @@ async def handle_tg_down(message, msg, mode="no_reply"):
     else:
         return None
 
+    try:
+        from .user_session import get_user_client
+        uc = await get_user_client()
+        if uc is not None and getattr(target_msg, "chat", None) and getattr(target_msg, "id", None):
+            u_msg = await uc.get_messages(target_msg.chat.id, target_msg.id)
+            if u_msg and (u_msg.video or u_msg.document or u_msg.audio):
+                path = await uc.download_media(
+                    u_msg,
+                    file_name=os.path.join(download_dir, ""),
+                    progress=progress_for_pyrogram,
+                    progress_args=("📥 Downloading (User Session)...", msg, c_time),
+                )
+                if path and os.path.isfile(path):
+                    return path
+    except Exception as u_err:
+        LOGGER.warning(f"User session download fallback to bot client: {u_err}")
+
     path = await target_msg.download(
         file_name=os.path.join(download_dir, ""),
         progress=progress_for_pyrogram,

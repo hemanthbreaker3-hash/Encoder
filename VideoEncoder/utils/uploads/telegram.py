@@ -96,9 +96,11 @@ async def _split_large_file_lossless(
                 cmd += ["-t", f"{seg_dur:.3f}"]
             cmd += [
                 "-i", file_path,
-                "-map", "0",
+                "-map", "0:v", "-map", "0:a?", "-map", "0:s?",
                 "-c", "copy",
+                "-max_interleave_delta", "0",
                 "-avoid_negative_ts", "make_zero",
+                "-ignore_unknown",
                 part_path,
             ]
             proc = await asyncio.create_subprocess_exec(

@@ -446,9 +446,11 @@ async def trim_command(client: Client, message: Message):
             "-ss", f"{start_s:.3f}",
             "-to", f"{end_s:.3f}",
             "-i", in_path,
-            "-map", "0",
+            "-map", "0:v", "-map", "0:a?", "-map", "0:s?",
             "-c", "copy",
+            "-max_interleave_delta", "0",
             "-avoid_negative_ts", "make_zero",
+            "-ignore_unknown",
             out_path,
         ]
         rc, _, err = await _run_cmd(cmd, timeout=900)
@@ -527,9 +529,11 @@ async def sample_command(client: Client, message: Message):
             "-ss", f"{start_s:.3f}",
             "-t", str(sample_sec),
             "-i", in_path,
-            "-map", "0",
+            "-map", "0:v", "-map", "0:a?", "-map", "0:s?",
             "-c", "copy",
+            "-max_interleave_delta", "0",
             "-avoid_negative_ts", "make_zero",
+            "-ignore_unknown",
             out_path,
         ]
         rc, _, err = await _run_cmd(cmd, timeout=600)
@@ -611,15 +615,21 @@ async def screenshots_command(client: Client, message: Message):
             rc, _, err = await _run_cmd(cmd, timeout=300)
             if rc != 0 or not os.path.isfile(sheet_path):
                 raise RuntimeError(err[-400:] if err else "Contact sheet generation failed.")
-            await message.reply_photo(
-                photo=sheet_path,
-                caption=(
-                    f"╭── {bsc(f'📸 {BOT_NAME} • 3X3 CONTACT SHEET')}\n"
-                    f"│ ▸ {sc('File')}: <code>{html.escape(base[:70])}</code>\n"
-                    f"│ ▸ {sc('Duration')}: <code>{_fmt_ts(dur)}</code>\n"
-                    f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
-                ),
+            sheet_cap = (
+                f"╭── {bsc(f'📸 {BOT_NAME} • 3X3 CONTACT SHEET')}\n"
+                f"│ ▸ {sc('File')}: <code>{html.escape(base[:70])}</code>\n"
+                f"│ ▸ {sc('Duration')}: <code>{_fmt_ts(dur)}</code>\n"
+                f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
             )
+            dm_cid = message.from_user.id if message.from_user else message.chat.id
+            is_grp = bool(message.from_user and message.chat and message.chat.id != dm_cid)
+            if is_grp:
+                try:
+                    await client.send_photo(chat_id=dm_cid, photo=sheet_path, caption=sheet_cap)
+                except Exception:
+                    await message.reply_photo(photo=sheet_path, caption=sheet_cap)
+            else:
+                await message.reply_photo(photo=sheet_path, caption=sheet_cap)
         else:
             step = dur / (count + 1)
             shots = []
@@ -848,7 +858,7 @@ async def rename_command(client: Client, message: Message):
             meta_tag = await db.get_user_metadata(uid) or await db.get_custom_metadata() or f"Encoded By {BOT_HANDLE}"
 
         await status.edit_text(f"🏷 {bsc('REMUXING TO')} <code>{html.escape(out_name[:60])}</code>...")
-        cmd = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", "0", "-c", "copy"]
+        cmd = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown"]
         if meta_tag:
             cmd += [
                 "-metadata", f"title={meta_tag}",
@@ -926,10 +936,14 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
         if action == "mitxt":
             doc = memory_file(name=sess["name"], contents=sess["txt"], bytes=True)
             await cb.answer("📄 Sending full MediaInfo report...")
-            await cb.message.reply_document(
-                document=doc,
-                caption=f"📄 {bsc(f'{BOT_NAME} • FULL MEDIAINFO REPORT')}\n<i>⚡ {BOT_HANDLE}</i>",
-            )
+            mi_cap = f"📄 {bsc(f'{BOT_NAME} • FULL MEDIAINFO REPORT')}\n<i>⚡ {BOT_HANDLE}</i>"
+            if cb.from_user and cb.message and cb.message.chat and cb.message.chat.id != cb.from_user.id:
+                try:
+                    await client.send_document(chat_id=cb.from_user.id, document=doc, caption=mi_cap)
+                except Exception:
+                    await cb.message.reply_document(document=doc, caption=mi_cap)
+            else:
+                await cb.message.reply_document(document=doc, caption=mi_cap)
 
         elif action == "ext":
             tid = parts[3] if len(parts) > 3 else ""
@@ -1978,7 +1992,7 @@ async def _lossless_concat_videos(
         "-f", "concat", "-safe", "0",
         "-fflags", "+genpts+igndts",
         "-i", list_txt3,
-        "-map", "0",
+        "-map", "0:v", "-map", "0:a?", "-map", "0:s?",
         "-c", "copy",
         "-max_interleave_delta", "0",
         "-avoid_negative_ts", "make_zero",
@@ -2413,8 +2427,8 @@ async def media_tools_collector(client: Client, message: Message):
             cmd = [
                 "ffmpeg", "-hide_banner", "-y",
                 "-i", vid_path, "-i", trk_path,
-                "-map", "0", "-map", "1:0",
-                "-c", "copy",
+                "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "1:0",
+                "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown",
                 f"-metadata:s:s:{existing_subs}", f"language={lang}",
                 out_path,
             ]
@@ -2424,8 +2438,8 @@ async def media_tools_collector(client: Client, message: Message):
             cmd = [
                 "ffmpeg", "-hide_banner", "-y",
                 "-i", vid_path, "-i", trk_path,
-                "-map", "0", "-map", "1:a:0",
-                "-c", "copy",
+                "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "1:a:0",
+                "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown",
                 f"-metadata:s:a:{existing_aud}", f"language={lang}",
                 out_path,
             ]

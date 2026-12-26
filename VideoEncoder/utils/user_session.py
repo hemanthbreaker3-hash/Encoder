@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 
 from pyrogram import Client, enums
 
@@ -51,7 +52,7 @@ async def stop_user_session():
 async def start_user_session(session_str: str) -> dict:
     """Validate and start a max-speed cbgram User Session client for >2GB uploads."""
     global _user_client
-    s = (session_str or "").strip()
+    s = re.sub(r"[\s`\"\']+", "", str(session_str or ""))
     if not s:
         await stop_user_session()
         raise ValueError("Session string cannot be empty.")
