@@ -22,6 +22,7 @@ from pyrogram.types import (
 )
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, encode_dir, memory_file
+from ..utils.audio_lang import build_default_audio_lang_args, is_untagged_lang, normalize_iso_lang, probe_audio_langs_async
 from ..utils.cmd_parser import build_task_opts, format_quality_label, parse_command_flags, parse_trim_ranges_from_str
 from ..utils.trim_renamer import (
     apply_trim_clip_rename,
@@ -780,6 +781,8 @@ async def trim_command(client: Client, message: Message):
         base, ext = os.path.splitext(os.path.basename(in_path))
         ext = ext or ".mkv"
         v_map = _pick_primary_video_map(in_path)
+        def_alang = await db.get_default_audio_lang(message.from_user.id)
+        trim_alang_args = build_default_audio_lang_args(in_path, def_alang, probed_langs=(await probe_audio_langs_async(in_path)) if def_alang else None)
 
         ok_count = 0
         fail_count = 0
@@ -819,6 +822,7 @@ async def trim_command(client: Client, message: Message):
                 "-max_interleave_delta", "0",
                 "-avoid_negative_ts", "make_zero",
                 "-ignore_unknown",
+                *trim_alang_args,
                 out_path,
             ])
             rc, _, err = await _run_cmd(cmd, timeout=900)
@@ -1015,6 +1019,28 @@ async def sample_command(client: Client, message: Message):
                         "Zero-download Telegram stream sample failed (download fallback is strictly disabled). "
                         + (err[-300:] if err else "")
                     )
+
+        sample_def_lang = normalize_iso_lang(await db.get_default_audio_lang(message.from_user.id))
+        if sample_def_lang and out_path and os.path.isfile(out_path):
+            s_alang_args = build_default_audio_lang_args(
+                out_path,
+                sample_def_lang,
+                probed_langs=await probe_audio_langs_async(out_path),
+            )
+            if s_alang_args:
+                s_tmp = os.path.join(out_dir, f"tagged_{os.path.basename(out_path)}")
+                s_cmd = ["ffmpeg", "-hide_banner", "-y", "-i", out_path, "-map", "0", "-c", "copy", *s_alang_args]
+                if out_path.lower().endswith((".mp4", ".mov", ".m4v")):
+                    s_cmd += ["-movflags", "+faststart"]
+                s_cmd.append(s_tmp)
+                rc_s, _, _ = await _run_cmd(s_cmd, timeout=180)
+                if rc_s == 0 and os.path.isfile(s_tmp) and os.path.getsize(s_tmp) > 0:
+                    shutil.move(s_tmp, out_path)
+                elif os.path.isfile(s_tmp):
+                    try:
+                        os.remove(s_tmp)
+                    except OSError:
+                        pass
 
         # Strictly upload /sample as playable Telegram Video Media (NEVER Document/File)
         await upload_to_tg(out_path, message, status, force_video=True)
@@ -1352,7 +1378,9 @@ async def rename_command(client: Client, message: Message):
             meta_tag = await db.get_user_metadata(uid) or await db.get_custom_metadata() or f"Encoded By {BOT_HANDLE}"
 
         await status.edit_text(f"🏷 {bsc('REMUXING TO')} <code>{html.escape(out_name[:60])}</code>...")
-        cmd = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown"]
+        def_alang = await db.get_default_audio_lang(uid)
+        ren_alang_args = build_default_audio_lang_args(in_path, def_alang, probed_langs=(await probe_audio_langs_async(in_path)) if def_alang else None)
+        cmd = ["ffmpeg", "-hide_banner", "-y", "-i", in_path, "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown", *ren_alang_args]
         if meta_tag:
             cmd += [
                 "-metadata", f"title={meta_tag}",
@@ -1654,7 +1682,7 @@ def _collect_media_from_path(root_path: str, video_files: list, audio_tracks: li
             sub_tracks.append((fp, default_lang or "eng"))
 
 
-async def _lossless_concat_audios(audio_files: list, out_path: str, workdir: str, status: Message, meta_tag: str = None) -> str:
+async def _lossless_concat_audios(audio_files: list, out_path: str, workdir: str, status: Message, meta_tag: str = None, default_lang: str = None) -> str:
     """Concatenate 2+ audio files losslessly first; auto-fallback to clean AAC .m4a if codecs differ."""
     list_txt = os.path.join(workdir, "audio_concat.txt")
     with open(list_txt, "w", encoding="utf-8") as lf:
@@ -1670,6 +1698,8 @@ async def _lossless_concat_audios(audio_files: list, out_path: str, workdir: str
     ]
     if meta_tag:
         cmd_copy += ["-metadata", f"title={meta_tag}"]
+    if default_lang:
+        cmd_copy += ["-metadata:s:a:0", f"language={default_lang}"]
     cmd_copy.append(out_path)
 
     try:
@@ -1698,6 +1728,8 @@ async def _lossless_concat_audios(audio_files: list, out_path: str, workdir: str
     ]
     if meta_tag:
         cmd_re += ["-metadata", f"title={meta_tag}"]
+    if default_lang:
+        cmd_re += ["-metadata:s:a:0", f"language={default_lang}"]
     cmd_re.append(fallback_out)
 
     rc2, _, err2 = await _run_cmd(cmd_re, timeout=1200)
@@ -2848,6 +2880,8 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
                 v_ext = f".{_ext_ov}" if _ext_ov else ".mkv"
                 out_name = _sanitize_filename(f"{base_stem}{v_ext}", f"{BOT_NAME}_Merged.mkv")
 
+        default_audio_lang = normalize_iso_lang(await db.get_default_audio_lang(uid))
+
         # Support Audio + Audio merge when no video files are present
         if not video_files and len(audio_tracks) >= 2:
             meta_tag = None
@@ -2859,6 +2893,7 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
                 workdir,
                 status,
                 meta_tag=meta_tag,
+                default_lang=default_audio_lang,
             )
             _cleanup_dir(workdir)
             _m_up = merge_task_opts.get("upload_as")
@@ -2903,11 +2938,22 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
             map_args = ["-map", "0:v", "-map", "0:a?", "-map", "0:s?"]
             meta_args = []
 
+            if default_audio_lang:
+                base_a_idx = 0
+                for st in base_streams:
+                    if st.get("codec_type") == "audio":
+                        st_tags = st.get("tags") or {}
+                        st_lang = st_tags.get("language") or st_tags.get("LANGUAGE") or ""
+                        if is_untagged_lang(st_lang):
+                            meta_args += [f"-metadata:s:a:{base_a_idx}", f"language={default_audio_lang}"]
+                        base_a_idx += 1
+
             inp_idx = 1
             for a_path, a_lang in audio_tracks:
+                eff_a_lang = default_audio_lang if (default_audio_lang and is_untagged_lang(a_lang)) else a_lang
                 cmd_mux += ["-i", a_path]
                 map_args += ["-map", f"{inp_idx}:a:0"]
-                meta_args += [f"-metadata:s:a:{existing_a}", f"language={a_lang}"]
+                meta_args += [f"-metadata:s:a:{existing_a}", f"language={eff_a_lang}"]
                 existing_a += 1
                 inp_idx += 1
 
@@ -2940,6 +2986,26 @@ async def _execute_video_merge(client: Client, status: Message, msess: dict):
             if final_path != target_out:
                 shutil.move(final_path, target_out)
                 final_path = target_out
+
+        if default_audio_lang and not has_extra_tracks and post_mode not in ("encode", "compress") and os.path.isfile(final_path):
+            m_alang_args = build_default_audio_lang_args(
+                final_path,
+                default_audio_lang,
+                probed_langs=await probe_audio_langs_async(final_path),
+            )
+            if m_alang_args:
+                tagged_tmp = os.path.join(out_dir, f"tagged_{os.path.basename(final_path)}")
+                rc_t, _, _ = await _run_cmd(
+                    ["ffmpeg", "-hide_banner", "-y", "-i", final_path, "-map", "0", "-c", "copy", *m_alang_args, tagged_tmp],
+                    timeout=600,
+                )
+                if rc_t == 0 and os.path.isfile(tagged_tmp) and os.path.getsize(tagged_tmp) > 0:
+                    shutil.move(tagged_tmp, final_path)
+                elif os.path.isfile(tagged_tmp):
+                    try:
+                        os.remove(tagged_tmp)
+                    except OSError:
+                        pass
 
         # Free downloaded parts before post-processing / uploading
         _cleanup_dir(workdir)
@@ -3079,8 +3145,9 @@ async def addaudio_command(client: Client, message: Message):
         return
 
     parts = arg_str.split()
-    lang = re.sub(r"[^a-zA-Z]", "", parts[0])[:3].lower() if parts else "und"
-    lang = lang or "und"
+    user_def_lang = normalize_iso_lang(await db.get_default_audio_lang(message.from_user.id))
+    lang = re.sub(r"[^a-zA-Z]", "", parts[0])[:3].lower() if parts else (user_def_lang or "und")
+    lang = lang or user_def_lang or "und"
     v_label = _media_display_name(media_msg) if media_msg else _url_short_label(url_arg)
 
     key = (message.chat.id, message.from_user.id)
@@ -3228,6 +3295,17 @@ async def media_tools_collector(client: Client, message: Message):
         out_path = os.path.join(out_dir, f"{base}_{'Subbed' if mode == 'sub' else 'DualAudio'}.mkv")
 
         lang = mux["lang"]
+        mux_def_lang = normalize_iso_lang(await db.get_default_audio_lang(uid))
+        mux_base_alang_args = []
+        if mux_def_lang:
+            base_ai = 0
+            for st in streams:
+                if st.get("codec_type") == "audio":
+                    st_t = st.get("tags") or {}
+                    st_l = st_t.get("language") or st_t.get("LANGUAGE") or ""
+                    if is_untagged_lang(st_l):
+                        mux_base_alang_args += [f"-metadata:s:a:{base_ai}", f"language={mux_def_lang}"]
+                    base_ai += 1
         if mode == "sub":
             existing_subs = sum(1 for s in streams if s.get("codec_type") == "subtitle")
             await status.edit_text(f"💬 {bsc(f'SOFT-MUXING {lang.upper()} SUBTITLE (LOSSLESS)...')}")
@@ -3237,6 +3315,7 @@ async def media_tools_collector(client: Client, message: Message):
                 "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "1:0",
                 "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown",
                 f"-metadata:s:s:{existing_subs}", f"language={lang}",
+                *mux_base_alang_args,
                 out_path,
             ]
         else:
@@ -3248,6 +3327,7 @@ async def media_tools_collector(client: Client, message: Message):
                 "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "1:a:0",
                 "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown",
                 f"-metadata:s:a:{existing_aud}", f"language={lang}",
+                *mux_base_alang_args,
                 out_path,
             ]
 

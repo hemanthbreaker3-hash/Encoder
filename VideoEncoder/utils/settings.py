@@ -6,6 +6,7 @@ from pyrogram.types import InlineKeyboardMarkup, Message
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER
 from .database.access_db import db
+from .audio_lang import format_lang_label
 from .ui_style import bsc, btn, sc
 
 
@@ -85,6 +86,7 @@ async def _collect_user_summary(user_id: int) -> dict:
 
     user_caption = await db.get_user_caption(user_id)
     caption_bold = (await db.get_caption_bold(user_id)) is True
+    default_audio_lang = await db.get_default_audio_lang(user_id)
 
     return {
         "extensions": extensions,
@@ -118,6 +120,7 @@ async def _collect_user_summary(user_id: int) -> dict:
         "effective_wm": effective_wm,
         "user_caption": user_caption,
         "caption_bold": caption_bold,
+        "default_audio_lang": default_audio_lang,
         "cm_codec": "H.265 (HEVC)" if (await db.get_cm_hevc(user_id)) is True else "H.264 (AVC)",
         "cm_codec_short": "H.265" if (await db.get_cm_hevc(user_id)) is True else "H.264",
         "cm_bits": "10-bit" if (await db.get_cm_bits(user_id)) is True else "8-bit",
@@ -170,6 +173,7 @@ async def OpenSettings(event: Message, user_id: int):
             f"│ ▸ {sc('Meta')}: <code>{meta_preview}</code>\n"
             f"│ ▸ {sc('Caption')}: <code>{cap_preview}</code>  •  {sc('Font')}: <code>{'Bold ✅' if s['caption_bold'] else 'Normal'}</code>\n"
             f"│ ▸ {sc('WM')}: {sc('Static')} {'✅' if s['static_wm'] else '✖️'} | {sc('Motion')} {'✅' if s['motion_wm'] else '✖️'} (<code>{wm_preview}</code>, {s['opacity']}%)\n"
+            f"│ ▸ {sc('Default Audio Lang')}: <code>{html.escape(format_lang_label(s['default_audio_lang']))}</code>\n"
             f"│\n"
             f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
         )
@@ -189,6 +193,13 @@ async def OpenSettings(event: Message, user_id: int):
                     [
                         btn("🖼 Thumb • Meta • Cap", callback_data="uset:menu"),
                         btn("🔤 Caption Font", callback_data="uset:cap_font"),
+                    ],
+                    [
+                        btn(
+                            f"🌐 Default Audio Lang: {(s['default_audio_lang'] or 'Off').upper()}",
+                            callback_data="uset:def_alang",
+                            style="primary" if s["default_audio_lang"] else None,
+                        ),
                     ],
                     [
                         btn("📤 Backup Settings", callback_data="uset:backup"),
@@ -570,3 +581,50 @@ async def CompressSettings(event: Message, user_id: int):
         pass
     except Exception as err:
         LOGGER.error(f"CompressSettings error: {err}")
+
+
+async def DefaultAudioLangSettings(event: Message, user_id: int):
+    try:
+        cur = await db.get_default_audio_lang(user_id)
+        cur_lbl = format_lang_label(cur)
+        presets = [
+            [("🇮🇳 Telugu", "tel"), ("🇮🇳 Hindi", "hin"), ("🇮🇳 Tamil", "tam")],
+            [("🇬🇧 English", "eng"), ("🇯🇵 Japanese", "jpn"), ("🇮🇳 Malayalam", "mal")],
+            [("🇮🇳 Kannada", "kan"), ("🇰🇷 Korean", "kor"), ("🇮🇳 Bengali", "ben")],
+        ]
+        rows = []
+        for prow in presets:
+            r = []
+            for lbl, code in prow:
+                active = (cur == code)
+                r.append(
+                    btn(
+                        f"{'✅ ' if active else ''}{lbl}",
+                        callback_data=f"uset:set_def_alang:{code}",
+                        style="success" if active else "primary",
+                    )
+                )
+            rows.append(r)
+        rows.append([
+            btn("✏️ Custom ISO Code", callback_data="uset:set_def_alang_custom", style="primary"),
+            btn("🚫 Disable (Off)", callback_data="uset:clear_def_alang", style="danger"),
+        ])
+        rows.append([btn("⬅️ Back to Settings", callback_data="Settings")])
+
+        text = (
+            f"╭── {bsc(f'🌐 {BOT_NAME} • DEFAULT AUDIO LANGUAGE')}\n"
+            f"│\n"
+            f"│ ▸ {sc('Active Default')}: <code>{html.escape(cur_lbl)}</code>\n"
+            f"│\n"
+            f"│ {sc('Whenever ANY task (encode, compress, lossless copy, trim, rename, merge, addaudio, addsub, sample) finds an audio track with NO language tag (or UND), this language is applied automatically.')}\n"
+            f"│ <i>{sc('Tracks that already have a real language tag are always preserved untouched.')}</i>\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        await event.edit(text=text, disable_web_page_preview=True, reply_markup=InlineKeyboardMarkup(rows))
+    except FloodWait as e:
+        await asyncio.sleep(e.value)
+        await DefaultAudioLangSettings(event, user_id)
+    except MessageNotModified:
+        pass
+    except Exception as e:
+        LOGGER.error(f"Error in DefaultAudioLangSettings: {e}")

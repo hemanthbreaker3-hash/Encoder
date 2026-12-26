@@ -12,6 +12,7 @@ from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import InlineKeyboardMarkup
 
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, download_dir, encode_dir
+from .audio_lang import is_untagged_lang, normalize_iso_lang, probe_audio_langs_async
 from .cmd_parser import KNOWN_VIDEO_EXTS, resolve_wr_boxes, sanitize_filename
 from .database.access_db import db
 from .display_progress import TimeFormatter, humanbytes
@@ -170,12 +171,15 @@ def _parse_hhmmss(ts: str) -> float:
     return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
 
 
-def _apply_audio_map_args(args: list, audio_map) -> bool:
+def _apply_audio_map_args(args: list, audio_map, default_audio_lang=None, probed_audio_langs=None) -> bool:
     """
-    Apply /af audio_map to FFmpeg args.
+    Apply /af audio_map to FFmpeg args and automatically tag any untagged/und audio stream
+    with the user's configured default_audio_lang.
     Returns True if audio streams are mapped, False if muted (-an).
-    Supports dict {"mute": True}, dict {"tracks": [{"map", "title", "lang"}]}, or list [idx, ...].
     """
+    def_lang = normalize_iso_lang(default_audio_lang)
+    probed = probed_audio_langs or []
+
     if isinstance(audio_map, dict):
         if audio_map.get("mute") or not audio_map.get("tracks"):
             args.append("-an")
@@ -185,7 +189,14 @@ def _apply_audio_map_args(args: list, audio_map) -> bool:
             args.extend(["-map", f"0:{tr['map']}"])
             args.extend([f"-disposition:a:{out_i}", "default" if out_i == 0 else "0"])
             lang = (tr.get("lang") or "").strip()
-            if lang:
+            if lang and not is_untagged_lang(lang):
+                args.extend([f"-metadata:s:a:{out_i}", f"language={lang}"])
+            elif def_lang:
+                src_a_idx = tr.get("a_idx")
+                src_tag = probed[src_a_idx] if (isinstance(src_a_idx, int) and 0 <= src_a_idx < len(probed)) else ""
+                if is_untagged_lang(src_tag):
+                    args.extend([f"-metadata:s:a:{out_i}", f"language={def_lang}"])
+            elif lang:
                 args.extend([f"-metadata:s:a:{out_i}", f"language={lang}"])
             title = (tr.get("title") or "").strip()
             if title:
@@ -195,8 +206,16 @@ def _apply_audio_map_args(args: list, audio_map) -> bool:
         for out_i, idx in enumerate(audio_map):
             args.extend(["-map", f"0:{idx}"])
             args.extend([f"-disposition:a:{out_i}", "default" if out_i == 0 else "0"])
+            if def_lang:
+                src_tag = probed[out_i] if out_i < len(probed) else ""
+                if is_untagged_lang(src_tag):
+                    args.extend([f"-metadata:s:a:{out_i}", f"language={def_lang}"])
         return True
     args.extend(["-map", "0:a?"])
+    if def_lang:
+        for idx, tag in enumerate(probed):
+            if is_untagged_lang(tag):
+                args.extend([f"-metadata:s:a:{idx}", f"language={def_lang}"])
     return True
 
 
@@ -232,6 +251,8 @@ async def encode(
     no_sub_flag = bool(opts.get("no_sub"))
     mute_flag = bool(opts.get("mute"))
     clip_tag = (opts.get("clip_tag") or "").strip()
+    default_audio_lang = await db.get_default_audio_lang(user_id)
+    probed_audio_langs = (await probe_audio_langs_async(filepath)) if (default_audio_lang and not mute_flag) else []
 
     is_compress = (mode == "compress")
     # If -wr delogo regions are active, video filtering requires an encode pass (cannot -c:v copy)
@@ -317,7 +338,7 @@ async def encode(
             copy_args.append("-an")
             _has_copy_audio = False
         else:
-            _has_copy_audio = _apply_audio_map_args(copy_args, audio_map)
+            _has_copy_audio = _apply_audio_map_args(copy_args, audio_map, default_audio_lang=default_audio_lang, probed_audio_langs=probed_audio_langs)
         if no_sub_flag:
             copy_args.append("-sn")
         else:
@@ -558,7 +579,7 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
             args.append("-an")
             _keep_enc_audio = False
         elif a_i:
-            _keep_enc_audio = _apply_audio_map_args(args, audio_map)
+            _keep_enc_audio = _apply_audio_map_args(args, audio_map, default_audio_lang=default_audio_lang, probed_audio_langs=probed_audio_langs)
         else:
             _keep_enc_audio = False
         if _keep_enc_audio:

@@ -90,6 +90,7 @@ class Database:
             cm_extensions="MKV",
             cm_audio="aac",
             cm_bitrate="128",
+            default_audio_lang=None,
         )
 
     async def add_user(self, id):
@@ -501,6 +502,7 @@ class Database:
         "motion_opacity", "user_metadata", "user_watermark", "user_caption",
         "caption_bold", "cm_hevc", "cm_crf", "cm_preset", "cm_resolution",
         "cm_bits", "cm_extensions", "cm_audio", "cm_bitrate",
+        "default_audio_lang",
     )
 
     _BOOL_FIELDS = frozenset((
@@ -510,7 +512,7 @@ class Database:
     ))
 
     _OPTIONAL_STR_FIELDS = frozenset((
-        "thumbnail", "user_metadata", "user_watermark", "user_caption",
+        "thumbnail", "user_metadata", "user_watermark", "user_caption", "default_audio_lang",
     ))
 
     @staticmethod
@@ -777,3 +779,12 @@ class Database:
     async def get_cm_bitrate(self, id):
         user = await self._get_user(id)
         return str(user.get("cm_bitrate", "128"))
+
+    async def set_default_audio_lang(self, id, lang):
+        val = str(lang).strip().lower() if lang else None
+        await self.col.update_one({"id": int(id)}, {"$set": {"default_audio_lang": val}}, upsert=True)
+
+    async def get_default_audio_lang(self, id):
+        user = await self._get_user(id)
+        val = user.get("default_audio_lang", None)
+        return str(val).strip().lower() if val else None

@@ -16,7 +16,8 @@ from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, memory_file, own
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat, output
-from ..utils.settings import CaptionFontSettings, OpenSettings, UserCustomSettings, _collect_user_summary
+from ..utils.audio_lang import format_lang_label, normalize_iso_lang
+from ..utils.settings import CaptionFontSettings, DefaultAudioLangSettings, OpenSettings, UserCustomSettings, _collect_user_summary
 from ..utils.ui_style import bsc, btn, sc
 
 # Pending per-user settings input state keyed by (chat_id, user_id)
@@ -67,6 +68,37 @@ async def user_settings_callbacks(client: Client, cb: CallbackQuery):
         elif action == "cap_font":
             _user_set_state.pop(key, None)
             await CaptionFontSettings(cb.message, user_id=uid)
+            await cb.answer()
+
+        elif action == "def_alang":
+            _user_set_state.pop(key, None)
+            await DefaultAudioLangSettings(cb.message, user_id=uid)
+            await cb.answer()
+
+        elif action.startswith("set_def_alang:"):
+            code = normalize_iso_lang(action.split(":", 1)[1])
+            await db.set_default_audio_lang(uid, code)
+            await cb.answer(f"✅ Default Audio Language set: {(code or 'Off').upper()}")
+            await DefaultAudioLangSettings(cb.message, user_id=uid)
+
+        elif action == "clear_def_alang":
+            await db.set_default_audio_lang(uid, None)
+            await cb.answer("🚫 Default Audio Language disabled.")
+            await DefaultAudioLangSettings(cb.message, user_id=uid)
+
+        elif action == "set_def_alang_custom":
+            _user_set_state[key] = {
+                "action": "set_def_alang_custom",
+                "expires": time.time() + _USET_TIMEOUT,
+                "msg": cb.message,
+            }
+            await cb.message.edit_text(
+                f"╭── {bsc('🌐 SET CUSTOM DEFAULT AUDIO LANGUAGE')}\n"
+                f"│ {sc('Send a 3-letter ISO code or language name (example:')} <code>tel</code>, <code>hin</code>, <code>tam</code>, <code>eng</code>, <code>jpn</code>, <code>Telugu</code>{sc(').')}\n"
+                f"╰── <i>{sc(f'Send your reply within {_USET_TIMEOUT}s or tap Cancel')}</i>",
+                disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup([[btn("✖️ Cancel", callback_data="uset:def_alang")]]),
+            )
             await cb.answer()
 
         elif action == "toggle_cap_bold":
@@ -310,6 +342,23 @@ async def user_settings_input_listener(client: Client, message: Message):
             await message.reply_text(f"✅ {bsc('CUSTOM UPLOAD CAPTION SAVED!')}")
             await UserCustomSettings(panel_msg, user_id=uid)
 
+        elif action == "set_def_alang_custom":
+            if not message.text:
+                await message.reply_text(f"❌ {bsc('PLEASE SEND A 3-LETTER ISO CODE (E.G. TEL, HIN, ENG).')}")
+                return
+            code = normalize_iso_lang(message.text.strip())
+            if not code:
+                await message.reply_text(
+                    f"❌ {bsc('INVALID LANGUAGE CODE.')} {sc('Send a 3-letter ISO code like')} <code>tel</code>, <code>hin</code>, <code>tam</code>, <code>eng</code>, <code>jpn</code>."
+                )
+                return
+            await db.set_default_audio_lang(uid, code)
+            _user_set_state.pop(key, None)
+            await message.reply_text(
+                f"✅ {bsc('DEFAULT AUDIO LANGUAGE SAVED')}: <code>{html.escape(format_lang_label(code))}</code>"
+            )
+            await DefaultAudioLangSettings(panel_msg, user_id=uid)
+
         elif action == "set_wm":
             val = (message.text or "").strip()
             if not val:
@@ -468,6 +517,7 @@ async def settings_viewer(bot: Client, event: Message):
         f"│ ▸ {sc('Metadata')}: <code>{meta_lbl}</code>\n"
         f"│ ▸ {sc('Watermark')}: {sc('Static')} {'✅' if s['static_wm'] else '✖️'} | {sc('Motion')} {'✅' if s['motion_wm'] else '✖️'} (<code>{wm_lbl}</code>, {s['opacity']}%)\n"
         f"│ ▸ {sc('Caption')}: <code>{cap_lbl}</code>\n"
+        f"│ ▸ {sc('Default Audio Lang')}: <code>{html.escape(format_lang_label(s['default_audio_lang']))}</code>\n"
         f"│\n"
         f"│ {bsc('📤 UPLOAD TARGET')}\n"
         f"│ ▸ {sc('Destination')}: <code>{'Google Drive' if s['drive'] else 'Telegram'}</code>  •  {sc('Mode')}: <code>{'Document' if s['doc'] else 'Video'}</code>\n"
