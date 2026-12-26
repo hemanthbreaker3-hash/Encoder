@@ -87,7 +87,7 @@ async def handle_tasks(message, mode):
             chat_id=message.chat.id if message.chat else 0,
             filename=_init_name,
             stage="Downloading",
-            mode=_p["mode"],
+            mode=(_p["mode"] if _p["has_flag"] else "copy"),
             quality=_q_str,
         )
         msg = await message.reply_text(f"💠 {bsc(f'{BOT_NAME} • INITIALIZING DOWNLOAD...')}")
@@ -125,12 +125,12 @@ async def tg_task(message, msg):
     if not filepath:
         await msg.edit(f"❌ {bsc('DOWNLOAD FAILED OR NO MEDIA FILE FOUND.')}")
         return
-    await msg.edit(f"🎬 {bsc(f'{BOT_NAME} • STARTING FFMPEG...')}")
+    await msg.edit(f"🎬 {bsc(f'{BOT_NAME} • STARTING PROCESS...')}")
     await handle_encode(
         filepath,
         message,
         msg,
-        mode=parsed["mode"],
+        mode=(parsed["mode"] if parsed["has_flag"] else "copy"),
         qualities=parsed["qualities"],
         custom_name=parsed["custom_name"],
         codec_override=parsed["codec"],
@@ -187,7 +187,7 @@ async def af_task(message, msg):
         message,
         msg,
         audio_map=audio_map,
-        mode=parsed["mode"],
+        mode=(parsed["mode"] if parsed["has_flag"] else "copy"),
         qualities=parsed["qualities"],
         custom_name=parsed["custom_name"],
         codec_override=parsed["codec"],
@@ -204,7 +204,7 @@ async def url_task(message, msg):
         filepath,
         message,
         msg,
-        mode=parsed["mode"],
+        mode=(parsed["mode"] if parsed["has_flag"] else "copy"),
         qualities=parsed["qualities"],
         custom_name=parsed["custom_name"],
         codec_override=parsed["codec"],
@@ -248,7 +248,7 @@ async def batch_task(message, msg):
                     fpath,
                     message,
                     msg_,
-                    mode=parsed["mode"],
+                    mode=(parsed["mode"] if parsed["has_flag"] else "copy"),
                     qualities=parsed["qualities"],
                     codec_override=parsed["codec"],
                 )

@@ -113,6 +113,21 @@ async def _collect_user_summary(user_id: int) -> dict:
         "effective_wm": effective_wm,
         "user_caption": user_caption,
         "caption_bold": caption_bold,
+        "cm_codec": "H.265 (HEVC)" if (await db.get_cm_hevc(user_id)) is True else "H.264 (AVC)",
+        "cm_codec_short": "H.265" if (await db.get_cm_hevc(user_id)) is True else "H.264",
+        "cm_bits": "10-bit" if (await db.get_cm_bits(user_id)) is True else "8-bit",
+        "cm_crf": await db.get_cm_crf(user_id),
+        "cm_preset": p_map.get(await db.get_cm_preset(user_id), "VeryFast"),
+        "cm_resolution": {"OG": "Source", "1080": "1080p", "720": "720p", "576": "576p", "480": "480p", "360": "360p"}.get(
+            await db.get_cm_resolution(user_id), "Source"
+        ),
+        "cm_extensions": (await db.get_cm_extensions(user_id)) or "MKV",
+        "cm_audio": a_map.get(await db.get_cm_audio(user_id), "AAC"),
+        "cm_bitrate": (
+            f"{await db.get_cm_bitrate(user_id)}k"
+            if (await db.get_cm_bitrate(user_id)) in ("192", "160", "128", "96", "64")
+            else "Source"
+        ),
     }
 
 
@@ -132,13 +147,13 @@ async def OpenSettings(event: Message, user_id: int):
         text = (
             f"╭── {bsc(f'✦ {BOT_NAME} • ENCODING SETTINGS ✦')}\n"
             f"│\n"
-            f"│ {bsc('🎬 VIDEO')}\n"
-            f"│ ▸ {sc('Format')}: <code>{s['extensions']}</code>  •  {sc('Quality')}: <code>{s['resolution']}</code>\n"
-            f"│ ▸ {sc('Codec')}: <code>{s['codec_short']} {s['bits']}</code>  •  {sc('CRF')}: <code>{s['crf']}</code>\n"
-            f"│ ▸ {sc('Preset')}: <code>{s['preset']}</code>  •  {sc('Tune')}: <code>{s['tune']}</code>  •  {sc('FPS')}: <code>{s['frame']}</code>\n"
+            f"│ {bsc('🎬 ENCODE SETTINGS (-en)')}\n"
+            f"│ ▸ <code>{s['codec_short']} {s['bits']}</code> • <code>{s['resolution']}</code> • CRF <code>{s['crf']}</code> • <code>{s['preset']}</code> • <code>{s['extensions']}</code>\n"
+            f"│ ▸ {sc('Audio')}: <code>{s['audio']}</code> • <code>{s['channels']}</code> • <code>{s['bitrate']}</code> • <code>{s['sample']}</code>\n"
             f"│\n"
-            f"│ {bsc('🔊 AUDIO')}\n"
-            f"│ ▸ <code>{s['audio']}</code> • <code>{s['channels']}</code> • <code>{s['bitrate']}</code> • <code>{s['sample']}</code>\n"
+            f"│ {bsc('🗜 COMPRESS SETTINGS (-cm)')}\n"
+            f"│ ▸ <code>{s['cm_codec_short']} {s['cm_bits']}</code> • <code>{s['cm_resolution']}</code> • CRF <code>{s['cm_crf']}</code> • <code>{s['cm_preset']}</code> • <code>{s['cm_extensions']}</code>\n"
+            f"│ ▸ {sc('Audio')}: <code>{s['cm_audio']}</code> • <code>{s['cm_bitrate']}</code>\n"
             f"│\n"
             f"│ {bsc('✨ EXTRAS & UPLOAD')}\n"
             f"│ ▸ {sc('Subs')}: {sc('Hard')} {'✅' if s['hardsub'] else '✖️'} | {sc('Soft')} {'✅' if s['softsub'] else '✖️'}\n"
@@ -156,20 +171,23 @@ async def OpenSettings(event: Message, user_id: int):
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
-                        btn("🎬 Video Settings", callback_data="VideoSettings"),
-                        btn("🔊 Audio Settings", callback_data="AudioSettings"),
+                        btn("🎬 Encode Settings", callback_data="VideoSettings", style="primary"),
+                        btn("🗜 Compress Settings", callback_data="CompressSettings", style="success"),
                     ],
                     [
-                        btn("🖼 Thumb • Meta • Cap", callback_data="uset:menu"),
+                        btn("🔊 Encode Audio", callback_data="AudioSettings"),
                         btn("✨ Extras & WM", callback_data="ExtraSettings"),
                     ],
                     [
+                        btn("🖼 Thumb • Meta • Cap", callback_data="uset:menu"),
                         btn("🔤 Caption Font", callback_data="uset:cap_font"),
-                        btn("📤 Backup Settings", callback_data="uset:backup"),
                     ],
                     [
+                        btn("📤 Backup Settings", callback_data="uset:backup"),
                         btn("📥 Import Settings", callback_data="uset:import"),
-                        btn("♻️ Reset Defaults", callback_data="uset:reset"),
+                    ],
+                    [
+                        btn("♻️ Reset Defaults", callback_data="uset:reset", style="danger"),
                     ],
                     [
                         btn("✖️ Close", callback_data="closeMeh"),
@@ -492,3 +510,54 @@ async def ExtraSettings(event: Message, user_id: int):
             await event.edit(f"<b>❌ {sc('Error in ExtraSettings')}:</b> <code>{html.escape(str(e))}</code>")
         except Exception:
             pass
+
+
+# Dedicated Compress Settings (-cm / /cm) Sub-Menu
+async def CompressSettings(event: Message, user_id: int):
+    try:
+        s = await _collect_user_summary(user_id)
+        text = (
+            f"╭── {bsc(f'✦ {BOT_NAME} • COMPRESS SETTINGS (-cm) ✦')}\n"
+            f"│ <i>{sc('Applied only when using')} <code>-cm</code> {sc('or')} <code>/cm</code></i>\n"
+            f"│\n"
+            f"│ ▸ {sc('Codec')}: <code>{s['cm_codec']}</code> ({s['cm_bits']})\n"
+            f"│ ▸ {sc('CRF')}: <code>{s['cm_crf']}</code>  •  {sc('Preset')}: <code>{s['cm_preset']}</code>\n"
+            f"│ ▸ {sc('Resolution')}: <code>{s['cm_resolution']}</code>  •  {sc('Format')}: <code>{s['cm_extensions']}</code>\n"
+            f"│ ▸ {sc('Audio')}: <code>{s['cm_audio']}</code>  •  {sc('Bitrate')}: <code>{s['cm_bitrate']}</code>\n"
+            f"│\n"
+            f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
+        )
+        await event.edit(
+            text=text,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        btn(f"Codec: {s['cm_codec_short']}", callback_data="triggerCmHevc", style="primary"),
+                        btn(f"Bits: {s['cm_bits']}", callback_data="triggerCmBits"),
+                    ],
+                    [
+                        btn(f"CRF: {s['cm_crf']}", callback_data="triggerCmCRF", style="success"),
+                        btn(f"Preset: {s['cm_preset']}", callback_data="triggerCmPreset"),
+                    ],
+                    [
+                        btn(f"Quality: {s['cm_resolution']}", callback_data="triggerCmResolution"),
+                        btn(f"Format: {s['cm_extensions']}", callback_data="triggerCmExtensions"),
+                    ],
+                    [
+                        btn(f"Audio: {s['cm_audio']}", callback_data="triggerCmAudio"),
+                        btn(f"Bitrate: {s['cm_bitrate']}", callback_data="triggerCmBitrate"),
+                    ],
+                    [
+                        btn("🔙 Back", callback_data="OpenSettings"),
+                        btn("✖️ Close", callback_data="closeMeh", style="danger"),
+                    ],
+                ]
+            ),
+        )
+    except FloodWait as e:
+        await asyncio.sleep(e.value)
+        await CompressSettings(event, user_id)
+    except MessageNotModified:
+        pass
+    except Exception as err:
+        LOGGER.error(f"CompressSettings error: {err}")

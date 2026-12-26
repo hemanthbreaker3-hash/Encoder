@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates ffmpeg git wget curl aria2 pv jq python3-dev \
     build-essential pkg-config libssl-dev \
     mediainfo libsm6 libxext6 libglib2.0-0 libgl1 \
-    libfontconfig1 libxrender1 \
+    libfontconfig1 fontconfig fonts-dejavu-core libxrender1 \
     p7zip-full mkvtoolnix \
  && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
  && rm -rf /var/lib/apt/lists/*
@@ -30,7 +30,10 @@ RUN python3 -m pip install --upgrade pip "setuptools>=68,<81" wheel maturin pack
     pip3 install --no-cache-dir -r requirements.txt
 
 COPY . .
-RUN chmod +x extract run.sh deploy.vps 2>/dev/null || true
+RUN chmod +x extract run.sh deploy.vps 2>/dev/null || true \
+ && mkdir -p /usr/share/fonts/truetype/alonekingstar \
+ && cp -f VideoEncoder/utils/extras/font.ttf /usr/share/fonts/truetype/alonekingstar/ 2>/dev/null || true \
+ && fc-cache -f 2>/dev/null || true
 
 EXPOSE 8080
 

@@ -296,8 +296,8 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
     if not qualities:
         qualities = [None]
 
-    user_id = message.from_user.id
-    if await db.get_hardsub(user_id):
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    if mode != "copy" and await db.get_hardsub(user_id):
         subs = await extract_subs(filepath, msg, user_id)
         if not subs:
             await msg.edit(f"⚠️ {bsc('COULD NOT EXTRACT SUBTITLES FOR HARDSUBBING.')}")
@@ -306,7 +306,7 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
     total_q = len(qualities)
     uploaded_results = []
     last_link = None
-    mode_tag = "COMPRESS" if mode == "compress" else "ENCODE"
+    mode_tag = "LOSSLESS COPY" if mode == "copy" else ("COMPRESS" if mode == "compress" else "ENCODE")
 
     for idx, q in enumerate(qualities, start=1):
         q_label = format_quality_label(q, mode=mode, codec=codec_override)
@@ -322,7 +322,7 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="encode", q
             pass
 
         update_task(
-            stage="Compressing" if mode == "compress" else "Encoding",
+            stage="Remuxing (Lossless)" if mode == "copy" else ("Compressing" if mode == "compress" else "Encoding"),
             filename=custom_name or os.path.basename(filepath),
             mode=mode,
             quality=q_label,

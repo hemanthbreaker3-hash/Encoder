@@ -82,6 +82,14 @@ class Database:
             user_watermark=None,
             user_caption=None,
             caption_bold=False,
+            cm_hevc=True,
+            cm_crf=28,
+            cm_preset="vf",
+            cm_resolution="OG",
+            cm_bits=False,
+            cm_extensions="MKV",
+            cm_audio="aac",
+            cm_bitrate="128",
         )
 
     async def add_user(self, id):
@@ -491,13 +499,14 @@ class Database:
         "metadata", "hardsub", "watermark", "subtitles", "resolution",
         "upload_as_doc", "crf", "resize", "thumbnail", "motion_watermark",
         "motion_opacity", "user_metadata", "user_watermark", "user_caption",
-        "caption_bold",
+        "caption_bold", "cm_hevc", "cm_crf", "cm_preset", "cm_resolution",
+        "cm_bits", "cm_extensions", "cm_audio", "cm_bitrate",
     )
 
     _BOOL_FIELDS = frozenset((
         "hevc", "aspect", "cabac", "tune", "bits", "drive", "metadata",
         "hardsub", "watermark", "subtitles", "upload_as_doc", "resize",
-        "motion_watermark", "caption_bold",
+        "motion_watermark", "caption_bold", "cm_hevc", "cm_bits",
     ))
 
     _OPTIONAL_STR_FIELDS = frozenset((
@@ -532,7 +541,7 @@ class Database:
             val = user.get(field, defaults.get(field))
             if field in self._BOOL_FIELDS:
                 val = self._coerce_bool(val, defaults.get(field, False))
-            elif field == "crf":
+            elif field in ("crf", "cm_crf"):
                 try:
                     val = max(0, min(51, int(val)))
                 except Exception:
@@ -596,7 +605,7 @@ class Database:
                 val = raw_settings[field]
                 if field in self._BOOL_FIELDS:
                     val = self._coerce_bool(val, defaults.get(field, False))
-                elif field == "crf":
+                elif field in ("crf", "cm_crf"):
                     try:
                         val = max(0, min(51, int(val)))
                     except Exception:
@@ -674,3 +683,60 @@ class Database:
             "caption_bold": bool(updates.get("caption_bold")),
             "panel_restored": panel_restored,
         }
+
+    # Dedicated Compress (-cm / /cm) Settings
+    async def set_cm_hevc(self, id, cm_hevc):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_hevc": bool(cm_hevc)}})
+
+    async def get_cm_hevc(self, id):
+        user = await self._get_user(id)
+        return user.get("cm_hevc", True)
+
+    async def set_cm_crf(self, id, cm_crf):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_crf": int(cm_crf)}})
+
+    async def get_cm_crf(self, id):
+        user = await self._get_user(id)
+        return int(user.get("cm_crf", 28))
+
+    async def set_cm_preset(self, id, cm_preset):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_preset": cm_preset}})
+
+    async def get_cm_preset(self, id):
+        user = await self._get_user(id)
+        return user.get("cm_preset", "vf")
+
+    async def set_cm_resolution(self, id, cm_resolution):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_resolution": cm_resolution}})
+
+    async def get_cm_resolution(self, id):
+        user = await self._get_user(id)
+        return user.get("cm_resolution", "OG")
+
+    async def set_cm_bits(self, id, cm_bits):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_bits": bool(cm_bits)}})
+
+    async def get_cm_bits(self, id):
+        user = await self._get_user(id)
+        return user.get("cm_bits", False)
+
+    async def set_cm_extensions(self, id, cm_extensions):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_extensions": cm_extensions}})
+
+    async def get_cm_extensions(self, id):
+        user = await self._get_user(id)
+        return user.get("cm_extensions", "MKV")
+
+    async def set_cm_audio(self, id, cm_audio):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_audio": cm_audio}})
+
+    async def get_cm_audio(self, id):
+        user = await self._get_user(id)
+        return user.get("cm_audio", "aac")
+
+    async def set_cm_bitrate(self, id, cm_bitrate):
+        await self.col.update_one({"id": int(id)}, {"$set": {"cm_bitrate": cm_bitrate}})
+
+    async def get_cm_bitrate(self, id):
+        user = await self._get_user(id)
+        return user.get("cm_bitrate", "128")

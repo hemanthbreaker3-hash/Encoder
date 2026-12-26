@@ -216,7 +216,7 @@ async def user_settings_callbacks(client: Client, cb: CallbackQuery):
                 "import": (
                     f"╭── {bsc('📥 IMPORT FULL SETTINGS BACKUP')}\n"
                     f"│ {sc('Send your exported')} <code>.json</code> {sc('settings backup file now.')}\n"
-                    f"│ {sc('All 29 settings, custom thumbnail image, caption font, metadata & watermark will be restored.')}"
+                    f"│ {sc('All encode & compress settings, custom thumbnail image, caption font, metadata & watermark will be restored.')}"
                 ),
             }
             _user_set_state[key] = {
@@ -434,18 +434,21 @@ async def settings_viewer(bot: Client, event: Message):
     wm_lbl = html.escape(s["effective_wm"])
 
     vset = (
-        f"╭── {bsc(f'✦ {BOT_NAME} • FULL ENCODE SETTINGS ✦')}\n"
+        f"╭── {bsc(f'✦ {BOT_NAME} • FULL ENCODE & COMPRESS SETTINGS ✦')}\n"
         f"│\n"
-        f"│ {bsc('🎬 VIDEO SETTINGS')}\n"
+        f"│ {bsc('🎬 ENCODE SETTINGS (-en)')}\n"
         f"│ ▸ {sc('Format')}: <code>{s['extensions']}</code>  •  {sc('Quality')}: <code>{s['resolution']}</code>\n"
         f"│ ▸ {sc('Codec')}: <code>{s['codec']}</code>  •  {sc('Bits')}: <code>{s['bits']}</code>\n"
         f"│ ▸ {sc('Preset')}: <code>{s['preset']}</code>  •  {sc('CRF')}: <code>{s['crf']}</code>\n"
         f"│ ▸ {sc('Tune')}: <code>{s['tune']}</code>  •  {sc('Aspect')}: <code>{s['aspect']}</code>\n"
         f"│ ▸ {sc('FPS')}: <code>{s['frame']}</code>  •  {sc('Reframe')}: <code>{s['reframe']}</code>  •  {sc('CABAC')}: {'✅' if s['cabac'] else '✖️'}\n"
+        f"│ ▸ {sc('Audio')}: <code>{s['audio']}</code> • <code>{s['channels']}</code> • <code>{s['bitrate']}</code> • <code>{s['sample']}</code>\n"
         f"│\n"
-        f"│ {bsc('🔊 AUDIO SETTINGS')}\n"
-        f"│ ▸ {sc('Codec')}: <code>{s['audio']}</code>  •  {sc('Channels')}: <code>{s['channels']}</code>\n"
-        f"│ ▸ {sc('Bitrate')}: <code>{s['bitrate']}</code>  •  {sc('Sample Rate')}: <code>{s['sample']}</code>\n"
+        f"│ {bsc('🗜 COMPRESS SETTINGS (-cm)')}\n"
+        f"│ ▸ {sc('Format')}: <code>{s['cm_extensions']}</code>  •  {sc('Quality')}: <code>{s['cm_resolution']}</code>\n"
+        f"│ ▸ {sc('Codec')}: <code>{s['cm_codec']}</code>  •  {sc('Bits')}: <code>{s['cm_bits']}</code>\n"
+        f"│ ▸ {sc('Preset')}: <code>{s['cm_preset']}</code>  •  {sc('CRF')}: <code>{s['cm_crf']}</code>\n"
+        f"│ ▸ {sc('Audio')}: <code>{s['cm_audio']}</code>  •  {sc('Bitrate')}: <code>{s['cm_bitrate']}</code>\n"
         f"│\n"
         f"│ {bsc('✨ SUBTITLES • BRANDING • CUSTOM')}\n"
         f"│ ▸ {sc('Hardsub')}: {'✅' if s['hardsub'] else '✖️'}  •  {sc('Softsubs')}: {'✅' if s['softsub'] else '✖️'}\n"

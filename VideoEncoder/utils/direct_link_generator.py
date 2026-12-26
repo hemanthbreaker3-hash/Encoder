@@ -109,6 +109,10 @@ def zippy_share(url: str) -> str:
     js_content = re.findall(r'\.href.=."/(.*?)";', str(js_script))
     js_content = 'var x = "/' + js_content[0] + '"'
 
+    try:
+        from js2py import EvalJs
+    except ImportError:
+        raise DirectDownloadLinkException('Zippyshare is no longer supported.')
     evaljs = EvalJs()
     setattr(evaljs, "x", None)
     evaljs.execute(js_content)

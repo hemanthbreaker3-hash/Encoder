@@ -10,7 +10,7 @@ from pyrogram.types import CallbackQuery
 from .. import BOT_HANDLE, BOT_NAME, LOGGER, app, download_dir, log, owner, sudo_users
 from ..plugins.queue import queue_answer
 from ..utils.database.access_db import db
-from ..utils.settings import AudioSettings, ExtraSettings, OpenSettings, VideoSettings
+from ..utils.settings import AudioSettings, CompressSettings, ExtraSettings, OpenSettings, VideoSettings
 from ..utils.task_tracker import clear_task, progress_buttons, render_live_progress_card
 from ..utils.ui_style import bsc, sc
 from ..video_utils.audio_selector import sessions
@@ -33,6 +33,10 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
         elif cb.data == "VideoSettings":
             await cb.answer()
             await VideoSettings(cb.message, user_id=cb.from_user.id)
+
+        elif cb.data == "CompressSettings":
+            await cb.answer()
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
 
         elif cb.data == "OpenSettings":
             await cb.answer()
@@ -269,6 +273,80 @@ async def callback_handlers(bot: Client, cb: CallbackQuery):
             await db.set_crf(cb.from_user.id, crf=nextcrf)
             await cb.answer(f"CRF set to {nextcrf}")
             await VideoSettings(cb.message, user_id=cb.from_user.id)
+
+        # ═══ SEPARATE COMPRESS SETTINGS (-cm) ═══
+        elif cb.data == "triggerCmHevc":
+            cur = await db.get_cm_hevc(cb.from_user.id)
+            if cur:
+                await db.set_cm_hevc(cb.from_user.id, cm_hevc=False)
+                if await db.get_cm_bits(cb.from_user.id):
+                    await db.set_cm_bits(cb.from_user.id, cm_bits=False)
+                await cb.answer("Compress codec set to H.264 (AVC)")
+            else:
+                await db.set_cm_hevc(cb.from_user.id, cm_hevc=True)
+                await cb.answer("Compress codec set to H.265 (HEVC)")
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
+
+        elif cb.data == "triggerCmBits":
+            cur = await db.get_cm_bits(cb.from_user.id)
+            if cur:
+                await db.set_cm_bits(cb.from_user.id, cm_bits=False)
+                await cb.answer("Compress bit depth set to 8-bit")
+            else:
+                if await db.get_cm_hevc(cb.from_user.id):
+                    await db.set_cm_bits(cb.from_user.id, cm_bits=True)
+                    await cb.answer("Compress bit depth set to 10-bit")
+                else:
+                    await cb.answer("H.264 only supports 8-bit here. Switch Compress codec to H.265 for 10-bit.", show_alert=True)
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
+
+        elif cb.data == "triggerCmCRF":
+            crf = int(await db.get_cm_crf(cb.from_user.id))
+            nextcrf = 22 if crf + 1 > 36 else crf + 1
+            await db.set_cm_crf(cb.from_user.id, cm_crf=nextcrf)
+            await cb.answer(f"Compress CRF set to {nextcrf}")
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
+
+        elif cb.data == "triggerCmPreset":
+            pre = await db.get_cm_preset(cb.from_user.id)
+            nxt = {"uf": "sf", "sf": "vf", "vf": "ft", "ft": "md", "md": "sl", "sl": "uf"}.get(pre, "vf")
+            await db.set_cm_preset(cb.from_user.id, cm_preset=nxt)
+            await cb.answer(f"Compress preset set to {nxt}")
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
+
+        elif cb.data == "triggerCmResolution":
+            res = await db.get_cm_resolution(cb.from_user.id)
+            nxt = {
+                "OG": "1080p",
+                "1080p": "720p",
+                "720p": "480p",
+                "480p": "360p",
+                "360p": "OG",
+            }.get(res, "OG")
+            await db.set_cm_resolution(cb.from_user.id, cm_resolution=nxt)
+            await cb.answer(f"Compress quality set to {nxt}")
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
+
+        elif cb.data == "triggerCmExtensions":
+            ex = await db.get_cm_extensions(cb.from_user.id)
+            nxt = {"MKV": "MP4", "MP4": "MKV"}.get(ex, "MKV")
+            await db.set_cm_extensions(cb.from_user.id, cm_extensions=nxt)
+            await cb.answer(f"Compress format set to {nxt}")
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
+
+        elif cb.data == "triggerCmAudio":
+            aud = await db.get_cm_audio(cb.from_user.id)
+            nxt = {"aac": "libopus", "libopus": "copy", "copy": "aac"}.get(aud, "aac")
+            await db.set_cm_audio(cb.from_user.id, cm_audio=nxt)
+            await cb.answer(f"Compress audio set to {nxt}")
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
+
+        elif cb.data == "triggerCmBitrate":
+            br = await db.get_cm_bitrate(cb.from_user.id)
+            nxt = {"64": "96", "96": "128", "128": "160", "160": "192", "192": "64"}.get(str(br), "128")
+            await db.set_cm_bitrate(cb.from_user.id, cm_bitrate=nxt)
+            await cb.answer(f"Compress audio bitrate set to {nxt} kbps")
+            await CompressSettings(cb.message, user_id=cb.from_user.id)
 
         # Audio Selector Callbacks
         elif cb.data.startswith("audiosel"):

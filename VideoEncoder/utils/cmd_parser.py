@@ -236,7 +236,7 @@ def parse_command_flags(text: Optional[str]) -> dict:
 def format_quality_label(res: Optional[str], mode: str = "encode", codec: Optional[str] = None) -> str:
     """Human-readable badge like '480p • H.265 • Compress' or '720p • Encode'."""
     q_str = "Source" if (not res or res == "OG") else f"{res}p"
-    mode_str = "Compress" if mode == "compress" else "Encode"
+    mode_str = "Lossless Copy" if mode == "copy" else ("Compress" if mode == "compress" else "Encode")
     if codec == "h265":
         return f"{q_str} • H.265 • {mode_str}"
     if codec == "h264":

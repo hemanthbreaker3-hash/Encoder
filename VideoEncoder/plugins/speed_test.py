@@ -44,8 +44,11 @@ async def speedtest_handler(_, message):
 
         share_url = result.get("share")
         if share_url:
-            await msg.delete()
-            await message.reply_photo(photo=share_url, caption=caption)
+            try:
+                await message.reply_photo(photo=share_url, caption=caption)
+                await msg.delete()
+            except Exception:
+                await msg.edit(caption)
         else:
             await msg.edit(caption)
     except Exception as e:

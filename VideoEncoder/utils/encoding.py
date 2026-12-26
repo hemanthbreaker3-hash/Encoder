@@ -113,7 +113,53 @@ async def extract_subs(filepath, msg, user_id):
 
 
 def _escape_ffmpeg_filter_path(p: str) -> str:
-    return p.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    return (
+        p.replace("\\", "/")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace(",", "\\,")
+        .replace(";", "\\;")
+    )
+
+
+def _pick_primary_video_map(filepath: str) -> str:
+    """Select the first real video stream (skipping embedded cover-art attached_pic streams)."""
+    streams = get_media_streams(filepath)
+    image_codecs = {"mjpeg", "png", "bmp", "webp", "gif", "tiff"}
+    fallback_idx = None
+    for st in streams:
+        if st.get("codec_type") != "video":
+            continue
+        idx = st.get("index")
+        if idx is None:
+            continue
+        if fallback_idx is None:
+            fallback_idx = idx
+        disp = st.get("disposition") or {}
+        cname = (st.get("codec_name") or "").lower()
+        if disp.get("attached_pic") == 1 or cname in image_codecs:
+            continue
+        return f"0:{idx}"
+    return f"0:{fallback_idx}" if fallback_idx is not None else "0:v:0"
+
+
+def _extract_ffmpeg_error(stderr_text: str, returncode: int) -> str:
+    """Extract the real root-cause lines from FFmpeg stderr (ignoring x265 info banners)."""
+    lines = []
+    for raw in (stderr_text or "").splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.startswith("x265 [info]:") or ln.startswith("x265 [warning]:"):
+            continue
+        lines.append(ln)
+    if not lines:
+        return f"FFmpeg exited with code {returncode}"
+    # Keep up to the last 3 meaningful lines so root cause before 'Error initializing output stream' is preserved
+    summary = " | ".join(lines[-3:])
+    return summary[:320]
 
 
 def _parse_hhmmss(ts: str) -> float:
@@ -142,13 +188,20 @@ async def encode(
     os.makedirs(download_dir, exist_ok=True)
     os.makedirs(encode_dir, exist_ok=True)
 
-    user_id = message.from_user.id
-    ex = await db.get_extensions(user_id)
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    is_compress = (mode == "compress")
+    is_copy = (mode == "copy")
+    ex = (await db.get_cm_extensions(user_id)) if is_compress else (await db.get_extensions(user_id))
     path, _extension = os.path.splitext(filepath)
     name = os.path.basename(path)
 
-    is_compress = (mode == "compress")
-    r_effective = res_override if res_override else await db.get_resolution(user_id)
+    r_effective = (
+        "OG" if is_copy else (
+            res_override if res_override else (
+                await db.get_cm_resolution(user_id) if is_compress else await db.get_resolution(user_id)
+            )
+        )
+    )
 
     # Default container extension from user /settings
     default_ext = ".mp4" if ex == "MP4" else (".avi" if ex == "AVI" else ".mkv")
@@ -189,267 +242,361 @@ async def encode(
     else:
         LOGGER.info(f"{'Compressing' if is_compress else 'Encoding'} ({r_effective}): {filepath} -> {output_filepath}")
 
+    # 100% Lossless Stream-Copy Mode (when NO -en / -cm / -h.264 / -h.265 flag was used)
+    if is_copy:
+        in_ext = os.path.splitext(filepath)[1].lower() or ".mkv"
+        if not clean_custom:
+            output_filepath = os.path.join(encode_dir, name + in_ext)
+            if os.path.abspath(output_filepath) == os.path.abspath(filepath):
+                output_filepath = os.path.join(encode_dir, f"{name}_remux{in_ext}")
+        copy_args = ["-map", "0:v", "-map_chapters", "0", "-map_metadata", "0"]
+        if audio_map:
+            for idx in audio_map:
+                copy_args.extend(["-map", f"0:{idx}"])
+            copy_args.extend(["-disposition:a:0", "default"])
+        else:
+            copy_args.extend(["-map", "0:a?"])
+        copy_args.extend(["-map", "0:s?", "-c", "copy", "-max_interleave_delta", "0", "-ignore_unknown"])
+        if await db.get_metadata_w(user_id):
+            meta_val = (
+                (await db.get_user_metadata(user_id))
+                or (await db.get_custom_metadata())
+                or f"{BOT_NAME} ({BOT_HANDLE})"
+            )
+            copy_args.extend([
+                "-metadata", f"title={meta_val}",
+                "-metadata:s:v", f"title={meta_val}",
+                "-metadata:s:a", f"title={meta_val}",
+            ])
+        if output_filepath.lower().endswith((".mp4", ".mov", ".m4v")):
+            copy_args.extend(["-movflags", "+faststart"])
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
+            "-progress", "pipe:1", "-y", "-i", filepath, *copy_args, output_filepath,
+        ]
+        stderr_log_path = os.path.join(download_dir, "ffmpeg_err.log")
+        with open(stderr_log_path, "wb") as err_fp:
+            proc = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE, stderr=err_fp)
+            cancelled = await handle_progress(
+                proc, msg, message, filepath,
+                mode_label="REMUXING (LOSSLESS)", quality_label="Source", codec_label="COPY", pass_info=pass_info,
+            )
+            await proc.wait()
+        if os.path.isfile(stderr_log_path):
+            try:
+                os.remove(stderr_log_path)
+            except OSError:
+                pass
+        if cancelled:
+            if os.path.isfile(output_filepath):
+                try: os.remove(output_filepath)
+                except OSError: pass
+            return None
+        if proc.returncode == 0 and os.path.isfile(output_filepath) and os.path.getsize(output_filepath) > 0:
+            return output_filepath
+        import shutil
+        shutil.copy2(filepath, output_filepath)
+        return output_filepath
+
+    # Normalize resolution (strip trailing 'p'/'P' so '720p' -> '720')
+    r_num = str(r_effective or "OG").strip()
+    if r_num.upper() != "OG":
+        r_num = r_num.rstrip("pP").strip() or "OG"
+    else:
+        r_num = "OG"
+
     # Video Codec & Bits (-h.264 / -h.265 override takes priority over /settings & -cm default)
     if codec_override == "h265":
         x265 = True
     elif codec_override == "h264":
         x265 = False
     else:
-        x265 = True if is_compress else await db.get_hevc(user_id)
-    b_10bit = await db.get_bits(user_id)
+        x265 = (await db.get_cm_hevc(user_id)) if is_compress else (await db.get_hevc(user_id))
+    b_10bit = (await db.get_cm_bits(user_id)) if is_compress else (await db.get_bits(user_id))
     codec_label = "H.265" if x265 else "H.264"
-    cmd_args = []
 
-    # Map primary video stream only (avoids crashing on embedded cover art attached_pic streams)
-    cmd_args.extend(["-map", "0:v:0", "-map_chapters", "0", "-map_metadata", "0"])
+    # Prevent HEVC + AVI container muxer failures by switching output to MKV
+    if x265 and eff_container == "AVI":
+        output_filepath = os.path.splitext(output_filepath)[0] + ".mkv"
+        eff_container = "MKV"
 
-    if x265:
-        cmd_args.extend(["-c:v", "libx265"])
-        if b_10bit:
-            cmd_args.extend(["-pix_fmt", "yuv420p10le"])
-        else:
-            cmd_args.extend(["-pix_fmt", "yuv420p"])
-    else:
-        cmd_args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+    # Pick the primary non-cover-art video stream (fixes Error initializing output stream 0:0 on cover-art files)
+    primary_v_map = _pick_primary_video_map(filepath)
 
-    # Preset
-    p = await db.get_preset(user_id)
+    # Preset (supports both Encode & Compress preset keys)
+    p = (await db.get_cm_preset(user_id)) if is_compress else (await db.get_preset(user_id))
     preset_map = {
         "uf": "ultrafast",
         "sf": "superfast",
         "vf": "veryfast",
         "f": "fast",
+        "ft": "fast",
         "m": "medium",
+        "md": "medium",
         "s": "slow",
+        "sl": "slow",
     }
-    chosen_preset = preset_map.get(p, "superfast")
-    if is_compress and chosen_preset in ("ultrafast", "superfast"):
-        chosen_preset = "fast"
-    cmd_args.extend(["-preset", chosen_preset])
+    chosen_preset = preset_map.get(p, "veryfast" if is_compress else "superfast")
 
-    # Frame Rate
-    fr = await db.get_frame(user_id)
-    fr_map = {
-        "ntsc": "ntsc",
-        "pal": "pal",
-        "film": "film",
-        "23.976": "24000/1001",
-        "30": "30",
-        "60": "60",
-    }
-    if fr in fr_map:
-        cmd_args.extend(["-r", fr_map[fr]])
+    # CRF (Encode & Compress each use their own dedicated /settings CRF, clamped 0..51)
+    if is_compress:
+        eff_crf = int(await db.get_cm_crf(user_id) or 28)
+    else:
+        crf = await db.get_crf(user_id)
+        if not crf:
+            crf = 22
+            await db.set_crf(user_id, crf=22)
+        eff_crf = int(crf)
+    eff_crf = max(0, min(51, eff_crf))
 
-    # Tune (apply safely to libx264 only; libx265 uses clean defaults without tune conflicts)
-    if not x265:
-        tune = await db.get_tune(user_id)
-        if tune:
-            cmd_args.extend(["-tune", "animation"])
-        else:
-            cmd_args.extend(["-tune", "film"])
-
-    # Aspect Ratio
-    ap = await db.get_aspect(user_id)
-    if ap:
-        cmd_args.extend(["-aspect", "16:9"])
-
-    # x264-only CABAC & Reframe
-    if not x265:
-        cbb = await db.get_cabac(user_id)
-        cmd_args.extend(["-coder", "1" if cbb else "0"])
-        rf = await db.get_reframe(user_id)
-        if rf in ("4", "8", "16"):
-            cmd_args.extend(["-refs", rf])
-
-    # CRF (Compress mode boosts CRF for smaller output size)
-    crf = await db.get_crf(user_id)
-    if not crf:
-        crf = 26
-        await db.set_crf(user_id, crf=26)
-    eff_crf = min(32, max(int(crf) + 4, 28)) if is_compress else int(crf)
-    cmd_args.extend(["-crf", str(eff_crf)])
-
-    # Video Filters (Resolution + Static Watermark + Hardsub + Motion Watermark)
-    vf_filters = []
-    if r_effective and r_effective != "OG":
-        if ap and r_effective in _FIXED_ASPECT_SCALES:
-            vf_filters.append(_FIXED_ASPECT_SCALES[r_effective])
-        elif str(r_effective).isdigit():
-            vf_filters.append(f"scale=-2:{r_effective}")
-
-    if await db.get_watermark(user_id):
-        wm_path = "VideoEncoder/utils/extras/watermark.ass"
-        if os.path.isfile(wm_path):
-            vf_filters.append(f"subtitles={_escape_ffmpeg_filter_path(wm_path)}")
-
-    h = await db.get_hardsub(user_id)
-    if h and os.path.isfile(subtitles_path):
-        vf_filters.append(f"subtitles={_escape_ffmpeg_filter_path(subtitles_path)}")
-
-    if await db.get_motion_watermark(user_id):
-        m_opacity = await db.get_motion_opacity(user_id)
-        alpha = {"50": "80", "75": "40", "100": "00"}.get(m_opacity, "80")
-
-        motion_text = (
-            (await db.get_user_watermark(user_id))
-            or (await db.get_custom_watermark())
+    # Shared metadata / audio / subtitle lookups
+    meta_on = await db.get_metadata_w(user_id)
+    meta_val = None
+    if meta_on:
+        meta_val = (
+            (await db.get_user_metadata(user_id))
+            or (await db.get_custom_metadata())
             or f"{BOT_NAME} ({BOT_HANDLE})"
         )
-        ass_file = "VideoEncoder/utils/extras/watermark.ass"
-        if os.path.exists(ass_file):
-            with open(ass_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith("Title:"):
-                        extracted = line.replace("Title:", "").strip()
-                        if extracted:
-                            motion_text = extracted
-                        break
+    s_copy = await db.get_subtitles(user_id)
+    h = False if is_compress else (await db.get_hardsub(user_id))
+    subs_i = get_codec(filepath, channel="s:0")
+    a = (await db.get_cm_audio(user_id)) if is_compress else (await db.get_audio(user_id))
+    a_i = get_codec(filepath, channel="a:0")
+    bit = (await db.get_cm_bitrate(user_id)) if is_compress else (await db.get_bitrate(user_id))
+    sr = "source" if is_compress else (await db.get_samplerate(user_id))
+    ch_pref = "source" if is_compress else (await db.get_channels(user_id))
+    ap = False if is_compress else (await db.get_aspect(user_id))
 
-        motion_ass_content = f"""[Script Info]
+    motion_ass_file = None
+
+    def _build_cmd_args(safe_fallback: bool = False):
+        nonlocal motion_ass_file
+        args = ["-map", primary_v_map, "-map_chapters", "0", "-map_metadata", "0"]
+
+        use_10bit = (x265 and b_10bit and not safe_fallback)
+        target_pix = "yuv420p10le" if use_10bit else "yuv420p"
+
+        if x265:
+            args.extend(["-c:v", "libx265", "-pix_fmt", target_pix])
+            if eff_container in ("MP4", "MOV", "M4V"):
+                args.extend(["-tag:v", "hvc1"])
+        else:
+            args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+
+        args.extend(["-preset", chosen_preset, "-crf", str(eff_crf)])
+
+        if not safe_fallback and not is_compress:
+            # Frame Rate (Encode Settings only)
+            fr_val = fr_setting
+            fr_map = {
+                "ntsc": "ntsc",
+                "pal": "pal",
+                "film": "film",
+                "23.976": "24000/1001",
+                "30": "30",
+                "60": "60",
+            }
+            if fr_val in fr_map:
+                args.extend(["-r", fr_map[fr_val]])
+
+            # Tune (libx264 only)
+            if not x265:
+                args.extend(["-tune", "animation" if tune_setting else "film"])
+
+            # Aspect Ratio
+            if ap:
+                args.extend(["-aspect", "16:9"])
+
+            # x264-only CABAC & Reframe
+            if not x265:
+                args.extend(["-coder", "1" if cabac_setting else "0"])
+                if reframe_setting in ("4", "8", "16"):
+                    args.extend(["-refs", reframe_setting])
+
+        # Video Filters (Resolution + Optional Watermarks/Hardsub + Clean Pixel Format)
+        vf = []
+        if r_num and r_num != "OG":
+            if ap and r_num in _FIXED_ASPECT_SCALES and not safe_fallback:
+                vf.append(_FIXED_ASPECT_SCALES[r_num])
+            elif r_num.isdigit():
+                vf.append(f"scale=-2:{r_num}")
+            else:
+                vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        else:
+            vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+
+        if not safe_fallback:
+            if wm_static_on:
+                wm_path = "VideoEncoder/utils/extras/watermark.ass"
+                if os.path.isfile(wm_path):
+                    vf.append(f"subtitles=filename='{_escape_ffmpeg_filter_path(wm_path)}'")
+
+            if h and os.path.isfile(subtitles_path):
+                vf.append(f"subtitles=filename='{_escape_ffmpeg_filter_path(subtitles_path)}'")
+
+            if wm_motion_on:
+                alpha = {"50": "80", "75": "40", "100": "00"}.get(motion_op, "80")
+                motion_ass_content = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1920
 PlayResY: 1080
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: MotionStyle,Arial,48,&H{alpha}FFFFFF,&H000000FF,&H{alpha}000000,&H{alpha}000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+Style: MotionStyle,DejaVu Sans,48,&H{alpha}FFFFFF,&H000000FF,&H{alpha}000000,&H{alpha}000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text}
+Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text_val}
 """
-        motion_ass_file = "VideoEncoder/utils/extras/motion.ass"
-        with open(motion_ass_file, "w", encoding="utf-8") as f:
-            f.write(motion_ass_content)
-        vf_filters.append(f"subtitles={_escape_ffmpeg_filter_path(motion_ass_file)}")
+                motion_ass_file = os.path.join(encode_dir, f"motion_{msg.id}.ass")
+                with open(motion_ass_file, "w", encoding="utf-8") as mf:
+                    mf.write(motion_ass_content)
+                vf.append(f"subtitles=filename='{_escape_ffmpeg_filter_path(motion_ass_file)}'")
 
-    if vf_filters:
-        cmd_args.extend(["-vf", ",".join(vf_filters)])
+        vf.append(f"format={target_pix}")
+        args.extend(["-vf", ",".join(vf)])
 
-    # Metadata Watermark (ALONEKINGSTAR)
-    if await db.get_metadata_w(user_id):
-        meta_val = (
-            (await db.get_user_metadata(user_id))
-            or (await db.get_custom_metadata())
-            or f"{BOT_NAME} ({BOT_HANDLE})"
-        )
-        cmd_args.extend(
-            [
+        # Metadata Watermark (ALONEKINGSTAR)
+        if meta_on and meta_val:
+            args.extend([
                 "-metadata", f"title={meta_val}",
                 "-metadata:s:v", f"title={meta_val}",
                 "-metadata:s:a", f"title={meta_val}",
-            ]
-        )
+            ])
 
-    # Subtitles (safely handle text vs bitmap subs across MKV/MP4/AVI)
-    s = await db.get_subtitles(user_id)
-    subs_i = get_codec(filepath, channel="s:0")
-    if subs_i and s and not h:
-        sub_codec_name = subs_i[0].lower()
+        # Subtitles (safely handle text vs bitmap subs across MKV/MP4/AVI)
+        if subs_i and s_copy and not h:
+            sub_codec_name = subs_i[0].lower()
+            if eff_container in ("MP4", "MOV", "M4V"):
+                if sub_codec_name in _TEXT_SUB_CODECS and not safe_fallback:
+                    args.extend(["-map", "0:s?", "-c:s", "mov_text"])
+            elif eff_container == "MKV":
+                args.extend(["-map", "0:s?", "-c:s", "copy"])
+
+        # Audio Settings (Separate Encode Audio vs Compress Audio Settings)
+        if a_i:
+            if audio_map:
+                for idx in audio_map:
+                    args.extend(["-map", f"0:{idx}"])
+                args.extend(["-disposition:a:0", "default"])
+            else:
+                args.extend(["-map", "0:a?"])
+
+            if safe_fallback:
+                if a == "copy":
+                    args.extend(["-c:a", "copy"])
+                else:
+                    args.extend(["-c:a", "aac", "-b:a", "128k"])
+            else:
+                if a == "dd":
+                    args.extend(["-c:a", "ac3"])
+                elif a == "aac":
+                    args.extend(["-c:a", "aac"])
+                elif a == "vorbis":
+                    args.extend(["-c:a", "libvorbis"])
+                elif a == "alac":
+                    args.extend(["-c:a", "alac"])
+                elif a in ("opus", "libopus"):
+                    args.extend(["-c:a", "libopus", "-vbr", "on"])
+                else:
+                    args.extend(["-c:a", "copy"])
+
+                if a in ("dd", "aac", "vorbis", "alac", "opus", "libopus"):
+                    if sr == "44.1K":
+                        args.extend(["-ar", "44100"])
+                    elif sr == "48K":
+                        args.extend(["-ar", "48000"])
+                    if a != "alac" and str(bit) in ("400", "320", "256", "224", "192", "160", "128", "96", "64"):
+                        args.extend(["-b:a", f"{bit}k"])
+
+                    ch_map = {"1.0": "1", "2.0": "2", "2.1": "3", "5.1": "6", "7.1": "8"}
+                    if ch_pref in ch_map:
+                        args.extend(["-rematrix_maxval", "1.0", "-ac", ch_map[ch_pref]])
+
         if eff_container in ("MP4", "MOV", "M4V"):
-            if sub_codec_name in _TEXT_SUB_CODECS:
-                cmd_args.extend(["-map", "0:s?", "-c:s", "mov_text"])
-        elif eff_container == "MKV":
-            cmd_args.extend(["-map", "0:s?", "-c:s", "copy"])
+            args.extend(["-movflags", "+faststart"])
 
-    # Audio Settings (Compress mode converts raw/copy audio to compact AAC 128k)
-    a = await db.get_audio(user_id)
-    a_i = get_codec(filepath, channel="a:0")
-    if a_i:
-        sr = await db.get_samplerate(user_id)
-        bit = await db.get_bitrate(user_id)
+        args.extend([
+            "-max_muxing_queue_size", "9999",
+            "-max_interleave_delta", "0",
+            "-ignore_unknown",
+            "-threads", "0",
+        ])
+        return args
 
-        if is_compress and a == "copy":
-            a = "aac"
-            bit = "128"
-        elif is_compress and bit in ("400", "320", "256", "224", "192", "source"):
-            bit = "128"
+    # Fetch Encode-only & watermark settings once
+    fr_setting = "source" if is_compress else (await db.get_frame(user_id))
+    tune_setting = False if is_compress else (await db.get_tune(user_id))
+    cabac_setting = False if is_compress else (await db.get_cabac(user_id))
+    reframe_setting = "pass" if is_compress else (await db.get_reframe(user_id))
+    wm_static_on = await db.get_watermark(user_id)
+    wm_motion_on = await db.get_motion_watermark(user_id)
+    motion_op = (await db.get_motion_opacity(user_id)) if wm_motion_on else "50"
+    motion_text_val = f"{BOT_NAME} ({BOT_HANDLE})"
+    if wm_motion_on:
+        motion_text_val = (
+            (await db.get_user_watermark(user_id))
+            or (await db.get_custom_watermark())
+            or f"{BOT_NAME} ({BOT_HANDLE})"
+        )
 
-        if audio_map:
-            for idx in audio_map:
-                cmd_args.extend(["-map", f"0:{idx}"])
-            cmd_args.extend(["-disposition:a:0", "default"])
-        else:
-            cmd_args.extend(["-map", "0:a?"])
-
-        if a == "dd":
-            cmd_args.extend(["-c:a", "ac3"])
-        elif a == "aac":
-            cmd_args.extend(["-c:a", "aac"])
-        elif a == "vorbis":
-            cmd_args.extend(["-c:a", "libvorbis"])
-        elif a == "alac":
-            cmd_args.extend(["-c:a", "alac"])
-        elif a == "opus":
-            cmd_args.extend(["-c:a", "libopus", "-vbr", "on"])
-        else:
-            cmd_args.extend(["-c:a", "copy"])
-
-        if a in ("dd", "aac", "vorbis", "alac", "opus"):
-            if sr == "44.1K":
-                cmd_args.extend(["-ar", "44100"])
-            elif sr == "48K":
-                cmd_args.extend(["-ar", "48000"])
-            if bit in ("400", "320", "256", "224", "192", "160", "128"):
-                cmd_args.extend(["-b:a", f"{bit}k"])
-
-            c = await db.get_channels(user_id)
-            ch_map = {"1.0": "1", "2.0": "2", "2.1": "3", "5.1": "6", "7.1": "8"}
-            if c in ch_map:
-                cmd_args.extend(["-rematrix_maxval", "1.0", "-ac", ch_map[c]])
-
-    if eff_container in ("MP4", "MOV", "M4V"):
-        cmd_args.extend(["-movflags", "+faststart"])
-
-    cmd_args.extend(["-max_muxing_queue_size", "9999", "-threads", "0"])
-
-    # Stream structured FFmpeg progress directly via pipe:1 for instant real-time updates
-    command = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostats",
-        "-progress",
-        "pipe:1",
-        "-y",
-        "-i",
-        filepath,
-        *cmd_args,
-        output_filepath,
-    ]
-
-    q_display = "Source" if (not r_effective or r_effective == "OG") else f"{r_effective}p"
+    q_display = "Source" if (not r_num or r_num == "OG") else f"{r_num}p"
     mode_label = "COMPRESSING" if is_compress else "ENCODING"
+    stderr_log_path = os.path.join(download_dir, f"ffmpeg_err_{msg.id}.log")
 
-    stderr_log_path = os.path.join(download_dir, "ffmpeg_err.log")
-    with open(stderr_log_path, "wb") as err_fp:
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=err_fp,
-        )
-        cancelled = await handle_progress(
-            proc,
-            msg,
-            message,
-            filepath,
-            mode_label=mode_label,
-            quality_label=q_display,
-            codec_label=codec_label,
-            pass_info=pass_info,
-        )
-        await proc.wait()
+    async def _run_ffmpeg_pass(args_list, pass_mode_label):
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
+            "-progress", "pipe:1", "-y", "-i", filepath,
+            *args_list, output_filepath,
+        ]
+        with open(stderr_log_path, "wb") as err_fp:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=err_fp,
+            )
+            was_cancelled = await handle_progress(
+                proc, msg, message, filepath,
+                mode_label=pass_mode_label,
+                quality_label=q_display,
+                codec_label=codec_label,
+                pass_info=pass_info,
+            )
+            await proc.wait()
+        err_text = ""
+        if os.path.isfile(stderr_log_path):
+            try:
+                with open(stderr_log_path, "r", encoding="utf-8", errors="replace") as err_fp:
+                    err_text = err_fp.read().strip()
+                os.remove(stderr_log_path)
+            except Exception:
+                pass
+        return proc.returncode, was_cancelled, err_text
 
-    e_response = ""
-    if os.path.isfile(stderr_log_path):
+    rc, cancelled, e_response = await _run_ffmpeg_pass(_build_cmd_args(safe_fallback=False), mode_label)
+
+    # Automatic Safe-Retry Fallback if primary FFmpeg pass fails (e.g., Error initializing output stream 0:0)
+    if not cancelled and (rc != 0 or not os.path.isfile(output_filepath) or os.path.getsize(output_filepath) == 0):
+        if e_response:
+            LOGGER.warning(f"Primary {mode_label} failed (rc={rc}): {e_response}")
+        if os.path.isfile(output_filepath):
+            try:
+                os.remove(output_filepath)
+            except OSError:
+                pass
+        LOGGER.info(f"Retrying {mode_label} with universal safe profile for {filepath}")
+        rc, cancelled, e_response_fb = await _run_ffmpeg_pass(
+            _build_cmd_args(safe_fallback=True),
+            f"{mode_label} (SAFE)",
+        )
+        if e_response_fb:
+            e_response = e_response_fb
+
+    if motion_ass_file and os.path.isfile(motion_ass_file):
         try:
-            with open(stderr_log_path, "r", encoding="utf-8", errors="replace") as err_fp:
-                e_response = err_fp.read().strip()
-            if e_response:
-                LOGGER.error(f"FFmpeg stderr: {e_response}")
-            os.remove(stderr_log_path)
-        except Exception:
+            os.remove(motion_ass_file)
+        except OSError:
             pass
 
     if cancelled:
@@ -460,10 +607,11 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
                 pass
         return None
 
-    if proc.returncode != 0 or not os.path.isfile(output_filepath) or os.path.getsize(output_filepath) == 0:
-        err_lines = [ln.strip() for ln in e_response.splitlines() if ln.strip()]
-        LAST_ENCODE_ERROR = err_lines[-1][:220] if err_lines else f"FFmpeg exited with code {proc.returncode}"
-        LOGGER.error(f"Encoding failed (rc={proc.returncode}): {LAST_ENCODE_ERROR}")
+    if rc != 0 or not os.path.isfile(output_filepath) or os.path.getsize(output_filepath) == 0:
+        if e_response:
+            LOGGER.error(f"FFmpeg stderr: {e_response}")
+        LAST_ENCODE_ERROR = _extract_ffmpeg_error(e_response, rc)
+        LOGGER.error(f"Encoding failed (rc={rc}): {LAST_ENCODE_ERROR}")
         if os.path.isfile(output_filepath):
             try:
                 os.remove(output_filepath)
