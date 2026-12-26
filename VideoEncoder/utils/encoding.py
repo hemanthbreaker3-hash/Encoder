@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 import os
+import secrets
 import re
 import subprocess
 import time
@@ -337,54 +338,90 @@ async def encode(
             output_filepath = os.path.join(target_encode_dir, name + _c_suf + in_ext)
             if os.path.abspath(output_filepath) == os.path.abspath(filepath):
                 output_filepath = os.path.join(target_encode_dir, f"{name}_remux{in_ext}")
-        copy_args = ["-map", "0:v", "-map_chapters", "0", "-map_metadata", "0"]
-        if mute_flag:
-            copy_args.append("-an")
-            _has_copy_audio = False
-        else:
-            _has_copy_audio = _apply_audio_map_args(copy_args, audio_map, default_audio_lang=default_audio_lang, probed_audio_langs=probed_audio_langs)
-        if no_sub_flag:
-            copy_args.append("-sn")
-        else:
-            copy_args.extend(["-map", "0:s?"])
-        copy_args.extend(["-c", "copy", *trim_dur_args, "-max_interleave_delta", "0", "-ignore_unknown"])
+        primary_copy_v_map = _pick_primary_video_map(filepath)
+        silent_progress = bool(opts.get("silent_progress"))
+
+        def _build_copy_args(include_subs: bool):
+            c_args = ["-map", primary_copy_v_map, "-map_chapters", "0", "-map_metadata", "0"]
+            if mute_flag:
+                c_args.append("-an")
+                has_aud = False
+            else:
+                has_aud = _apply_audio_map_args(c_args, audio_map, default_audio_lang=default_audio_lang, probed_audio_langs=probed_audio_langs)
+            if no_sub_flag or not include_subs:
+                c_args.append("-sn")
+            else:
+                c_args.extend(["-map", "0:s?"])
+            c_args.extend(["-c", "copy", *trim_dur_args, "-max_interleave_delta", "0", "-ignore_unknown"])
+            if output_filepath.lower().endswith((".mp4", ".mov", ".m4v")):
+                c_args.extend(["-movflags", "+faststart"])
+            return c_args, has_aud
+
+        copy_args, _has_copy_audio = _build_copy_args(include_subs=True)
+        meta_tail = []
         if (not no_meta_flag) and await db.get_metadata_w(user_id):
             meta_val = (
                 (await db.get_user_metadata(user_id))
                 or (await db.get_custom_metadata())
                 or f"{BOT_NAME} ({BOT_HANDLE})"
             )
-            copy_args.extend([
+            meta_tail = [
                 "-metadata", f"title={meta_val}",
                 "-metadata:s:v", f"title={meta_val}",
                 *([] if (isinstance(audio_map, dict) or not _has_copy_audio) else ["-metadata:s:a", f"title={meta_val}"]),
-            ])
-        if output_filepath.lower().endswith((".mp4", ".mov", ".m4v")):
-            copy_args.extend(["-movflags", "+faststart"])
-        command = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
-            "-progress", "pipe:1", "-y", *trim_in_args, "-i", filepath, *copy_args, output_filepath,
-        ]
-        stderr_log_path = os.path.join(download_dir, "ffmpeg_err.log")
-        with open(stderr_log_path, "wb") as err_fp:
-            proc = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE, stderr=err_fp)
-            cancelled = await handle_progress(
-                proc, msg, message, filepath,
-                mode_label="REMUXING (LOSSLESS)", quality_label="Source", codec_label="COPY", pass_info=pass_info,
-            )
-            await proc.wait()
-        if os.path.isfile(stderr_log_path):
-            try:
-                os.remove(stderr_log_path)
-            except OSError:
-                pass
+            ]
+
+        async def _run_copy_once(c_args):
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
+                "-progress", "pipe:1", "-y", *trim_in_args, "-i", filepath, *c_args, *meta_tail, output_filepath,
+            ]
+            err_log = os.path.join(download_dir, f"ffmpeg_err_{msg.id}_{secrets.token_hex(3)}.log")
+            with open(err_log, "wb") as err_fp:
+                p_sub = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=err_fp)
+                if silent_progress:
+                    await p_sub.communicate()
+                    was_cancel = False
+                else:
+                    was_cancel = await handle_progress(
+                        p_sub, msg, message, filepath,
+                        mode_label="REMUXING (LOSSLESS)", quality_label="Source", codec_label="COPY", pass_info=pass_info,
+                    )
+                    await p_sub.wait()
+            err_txt = ""
+            if os.path.isfile(err_log):
+                try:
+                    with open(err_log, "r", encoding="utf-8", errors="replace") as fp_e:
+                        err_txt = fp_e.read().strip()
+                    os.remove(err_log)
+                except OSError:
+                    pass
+            return p_sub.returncode, was_cancel, err_txt
+
+        rc, cancelled, copy_err = await _run_copy_once(copy_args)
+        if not cancelled and (rc != 0 or not os.path.isfile(output_filepath) or os.path.getsize(output_filepath) == 0):
+            # Retry without subtitle copy if container (e.g. MP4) rejects MKV/ASS/PGS subtitle streams
+            if not no_sub_flag and output_filepath.lower().endswith((".mp4", ".mov", ".m4v")):
+                if os.path.isfile(output_filepath):
+                    try: os.remove(output_filepath)
+                    except OSError: pass
+                copy_args_nosub, _ = _build_copy_args(include_subs=False)
+                rc, cancelled, copy_err = await _run_copy_once(copy_args_nosub)
+
         if cancelled:
             if os.path.isfile(output_filepath):
                 try: os.remove(output_filepath)
                 except OSError: pass
             return None
-        if proc.returncode == 0 and os.path.isfile(output_filepath) and os.path.getsize(output_filepath) > 0:
+        if rc == 0 and os.path.isfile(output_filepath) and os.path.getsize(output_filepath) > 0:
             return output_filepath
+        if trim_range:
+            if os.path.isfile(output_filepath):
+                try: os.remove(output_filepath)
+                except OSError: pass
+            _set_last_encode_error(copy_err[-300:] if copy_err else "FFmpeg lossless trim failed.")
+            LOGGER.warning(f"Lossless trim failed (rc={rc}): {copy_err[-300:]}")
+            return None
         import shutil
         shutil.copy2(filepath, output_filepath)
         return output_filepath
@@ -648,7 +685,7 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
 
     q_display = "Source" if (not r_num or r_num == "OG") else f"{r_num}p"
     mode_label = "REMOVING WATERMARK" if wr_only_source else ("COMPRESSING" if is_compress else "ENCODING")
-    stderr_log_path = os.path.join(download_dir, f"ffmpeg_err_{msg.id}.log")
+    stderr_log_path = os.path.join(download_dir, f"ffmpeg_err_{msg.id}_{secrets.token_hex(3)}.log")
 
     async def _run_ffmpeg_pass(args_list, pass_mode_label):
         cmd = [

@@ -13,7 +13,7 @@ import tarfile
 import urllib.request
 import zipfile
 
-from pyrogram import Client, enums, filters
+from pyrogram import Client, StopPropagation, enums, filters
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
@@ -28,6 +28,7 @@ from ..utils.trim_renamer import (
     apply_trim_clip_rename,
     handle_trim_rename_callback,
     handle_trim_rename_text,
+    prompt_trim_ranges_input,
     prompt_trim_rename_before_upload,
     upload_trim_clips_concurrent,
 )
@@ -731,10 +732,11 @@ async def trim_command(client: Client, message: Message):
 
     media_msg, url_arg, arg_str = _extract_source_and_args(message)
 
-    if (not media_msg and not url_arg) or not arg_str:
+    if not media_msg and not url_arg:
         await message.reply_text(
             f"╭── {bsc('✂️ LOSSLESS VIDEO TRIMMER (SINGLE, MULTI & MILLISECONDS)')}\n"
-            f"│ {sc('Reply to any video/file or pass a direct link with 1 or unlimited ranges:')}\n"
+            f"│ {sc('Reply to any video/file or pass a direct link with 1 or unlimited ranges (or no args for interactive input):')}\n"
+            f"│ ▸ {sc('Interactive')}: <code>/trim</code> ({sc('reply to video')})\n"
             f"│ ▸ {sc('Single')}: <code>/trim 00:01:20 00:03:45</code>\n"
             f"│ ▸ {sc('Milliseconds')}: <code>/trim 00:01:20:500-00:03:45:250</code>\n"
             f"│ ▸ {sc('Multi-Clip')}: <code>/trim 00:01:00:000-00:02:00:500,00:05:00:250-00:06:30:750</code>\n"
@@ -745,33 +747,60 @@ async def trim_command(client: Client, message: Message):
         )
         return
 
-    # Optional -n CustomName / -doc / -vid
+    # Optional -n CustomName / -doc / -vid (can appear before or after timestamps)
     custom_name = None
     force_doc = False
     force_vid = False
-    name_match = re.search(r"(?:^|\s)(?:-n|--name)\s+(.+?)(?=\s+-(?:doc|vid|video)\b|$)", arg_str, re.IGNORECASE)
-    if name_match:
-        custom_name = name_match.group(1).strip().strip('"').strip("'")
-        arg_str = (arg_str[:name_match.start()] + " " + arg_str[name_match.end():]).strip()
     if re.search(r"(?:^|\s)--?doc\b", arg_str, re.IGNORECASE):
         force_doc = True
         arg_str = re.sub(r"(?:^|\s)--?doc\b", " ", arg_str, flags=re.IGNORECASE).strip()
     if re.search(r"(?:^|\s)--?(?:vid|video)\b", arg_str, re.IGNORECASE):
         force_vid = True
         arg_str = re.sub(r"(?:^|\s)--?(?:vid|video)\b", " ", arg_str, flags=re.IGNORECASE).strip()
+    name_match = re.search(
+        r"(?:^|\s)(?:-n|--name)\s+(.+?)(?=\s+(?:\d{1,2}:\d{2}|-(?:doc|vid|video|trim|cut)\b)|$)",
+        arg_str,
+        re.IGNORECASE,
+    )
+    if name_match:
+        custom_name = name_match.group(1).strip().strip('"').strip("'")
+        arg_str = (arg_str[:name_match.start()] + " " + arg_str[name_match.end():]).strip()
 
-    trim_ranges = parse_trim_ranges_from_str(arg_str)
-    if not trim_ranges:
+    trim_ranges = parse_trim_ranges_from_str(arg_str) if arg_str else []
+    if arg_str and not trim_ranges:
         await message.reply_text(
-            f"❌ {bsc('INVALID OR MISSING TIMESTAMPS')}\n"
+            f"❌ {bsc('INVALID TIMESTAMPS')}\n"
             f"▸ {sc('Single')}: <code>/trim 00:01:00-00:02:30</code> {sc('or')} <code>/trim 00:01:00:500-00:02:30:250</code>\n"
             f"▸ {sc('Multiple')}: <code>/trim 00:01:00:000-00:02:00:500,00:05:00:250-00:06:30:000</code>"
         )
         return
 
-    total_clips = len(trim_ranges)
-    hdr_lbl = f"PREPARING {total_clips} LOSSLESS CLIPS..." if total_clips > 1 else f"PREPARING LOSSLESS TRIM ({_fmt_ts(trim_ranges[0][0])} → {_fmt_ts(trim_ranges[0][1]) if trim_ranges[0][1] is not None else 'END'})..."
-    status = await message.reply_text(f"✂️ {bsc(hdr_lbl)}")
+    if not trim_ranges:
+        init_name = _media_display_name(media_msg) if media_msg else _url_short_label(url_arg or "")
+        init_dur = (
+            getattr(media_msg.video, "duration", None)
+            if (media_msg and getattr(media_msg, "video", None))
+            else None
+        )
+        status = await message.reply_text(f"✂️ {bsc('OPENING INTERACTIVE TRIM MENU...')}")
+        trim_ranges, status = await prompt_trim_ranges_input(
+            status,
+            message,
+            media_name=init_name,
+            duration=init_dur,
+        )
+        if not trim_ranges:
+            return
+        total_clips = len(trim_ranges)
+        hdr_lbl = f"PREPARING {total_clips} LOSSLESS CLIPS..." if total_clips > 1 else f"PREPARING LOSSLESS TRIM ({_fmt_ts(trim_ranges[0][0])} → {_fmt_ts(trim_ranges[0][1]) if trim_ranges[0][1] is not None else 'END'})..."
+        try:
+            await status.edit_text(f"✂️ {bsc(hdr_lbl)}")
+        except Exception:
+            pass
+    else:
+        total_clips = len(trim_ranges)
+        hdr_lbl = f"PREPARING {total_clips} LOSSLESS CLIPS..." if total_clips > 1 else f"PREPARING LOSSLESS TRIM ({_fmt_ts(trim_ranges[0][0])} → {_fmt_ts(trim_ranges[0][1]) if trim_ranges[0][1] is not None else 'END'})..."
+        status = await message.reply_text(f"✂️ {bsc(hdr_lbl)}")
     workdir = os.path.join(download_dir, f"trim_{message.from_user.id}_{int(time.time())}")
     out_dir = os.path.join(encode_dir, f"trim_{message.from_user.id}_{int(time.time())}")
     try:
@@ -873,7 +902,11 @@ async def trim_command(client: Client, message: Message):
             raise RuntimeError("No clips could be trimmed from the provided timestamps.")
 
         # Step 2: Show numbered trimmed list & let user rename any/all clips (with optional extension) before upload
-        confirmed_clips = await prompt_trim_rename_before_upload(status, message, produced_clips)
+        panel_ref = {"msg": status}
+        confirmed_clips = await prompt_trim_rename_before_upload(
+            status, message, produced_clips, panel_ref=panel_ref
+        )
+        status = panel_ref.get("msg") or status
         if confirmed_clips is None:
             try:
                 await status.edit_text(f"✖️ {bsc(f'{BOT_NAME} • TRIM UPLOAD CANCELLED.')}")
@@ -906,12 +939,13 @@ async def trim_command(client: Client, message: Message):
             else:
                 fail_count += 1
 
-        if total_clips == 1 and ok_count == 1:
+        selected_total = len(confirmed_clips)
+        if selected_total == 1 and ok_count == 1:
             await _finish_upload_status(status, message, last_name)
         else:
             await status.edit_text(
                 f"╭── {bsc(f'✅ {BOT_NAME} • MULTI-TRIM COMPLETE!')}\n"
-                f"│ ▸ {sc('Uploaded')}: <code>{ok_count}/{total_clips}</code> {sc('clips to your DM')}"
+                f"│ ▸ {sc('Uploaded')}: <code>{ok_count}/{selected_total}</code> {sc('clips to your DM')}"
                 + (f" • <code>{fail_count}</code> {sc('failed')}" if fail_count else "") + "\n"
                 f"╰── <i>⚡ {bsc(BOT_NAME)} • {BOT_HANDLE}</i>"
             )
@@ -1467,6 +1501,7 @@ async def trim_menu_callbacks(client: Client, cb: CallbackQuery):
     token = parts[2] if len(parts) > 2 else ""
     LOGGER.info(f"Trim callback received: action={action} token={token} user={cb.from_user.id if cb.from_user else None}")
     await handle_trim_rename_callback(cb, action, token)
+    raise StopPropagation
 
 
 @app.on_callback_query(filters.regex("^mtool:"), group=1)
@@ -3469,11 +3504,13 @@ async def addaudio_command(client: Client, message: Message):
 
 @app.on_message(filters.incoming, group=1)
 async def trim_rename_text_listener(client: Client, message: Message):
+    consumed = False
     try:
-        if await handle_trim_rename_text(message):
-            return
+        consumed = await handle_trim_rename_text(message)
     except Exception as e:
         LOGGER.error(f"Trim rename text listener error: {e}")
+    if consumed:
+        raise StopPropagation
 
 
 @app.on_message(filters.incoming, group=4)

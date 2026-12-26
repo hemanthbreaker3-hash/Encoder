@@ -21,7 +21,8 @@ from .cmd_parser import (
 )
 from .direct_link_generator import direct_link_generator
 from .display_progress import progress_for_pyrogram
-from .encoding import get_media_streams
+from .encoding import get_duration, get_media_streams
+from .trim_renamer import prompt_trim_ranges_input
 from .helper import (
     delete_downloads,
     get_zip_folder,
@@ -192,8 +193,31 @@ async def _run_single_media_pipeline(filepath: str, message, msg, parsed: dict):
         active_wr_regions = list(wr_res or [])
         msg = await message.reply(f"🎬 {bsc(f'{BOT_NAME} • STARTING PROCESS...')}")
 
-    # Recompute effective mode (if user tapped Skip WR and no -en/-cm/-h.264/-h.265 was set, stays lossless copy!)
+    # Step 2b: Interactive Trim Range Input when -trim / -cut flag was passed without timestamps
     parsed_eff = dict(parsed)
+    if parsed_eff.get("trim_flag") and not parsed_eff.get("trims"):
+        dur_s = None
+        try:
+            dur_s = await asyncio.to_thread(get_duration, filepath)
+        except Exception:
+            dur_s = None
+        chosen_ranges, msg = await prompt_trim_ranges_input(
+            msg,
+            message,
+            media_name=os.path.basename(filepath),
+            duration=dur_s,
+        )
+        if not chosen_ranges:
+            if os.path.isfile(filepath):
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+            return
+        parsed_eff["trims"] = chosen_ranges
+        parsed_eff["trim"] = chosen_ranges[0]
+
+    # Recompute effective mode (if user tapped Skip WR and no -en/-cm/-h.264/-h.265 was set, stays lossless copy!)
     parsed_eff["wr"] = bool(active_wr_regions)
     parsed_eff["wr_regions"] = active_wr_regions
     eff_mode = effective_task_mode(parsed_eff)

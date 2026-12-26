@@ -145,7 +145,10 @@ def btn(
     if url is not None:
         button = InlineKeyboardButton(styled_text, url=url)
     else:
-        button = InlineKeyboardButton(styled_text, callback_data=callback_data)
+        cb_val = str(callback_data) if callback_data is not None else "mtool:noop:0"
+        if len(cb_val.encode("utf-8")) > 64:
+            cb_val = cb_val.encode("utf-8")[:64].decode("utf-8", errors="ignore")
+        button = InlineKeyboardButton(styled_text, callback_data=cb_val)
 
     setattr(button, "_btn_style", chosen_style)
     return button
@@ -172,7 +175,10 @@ def _serialize_inline_markup(reply_markup: Any) -> Optional[Dict[str, Any]]:
             if b_url is not None:
                 item["url"] = b_url
             elif b_cb is not None:
-                item["callback_data"] = str(b_cb)
+                cb_str = str(b_cb)
+                if len(cb_str.encode("utf-8")) > 64:
+                    cb_str = cb_str.encode("utf-8")[:64].decode("utf-8", errors="ignore")
+                item["callback_data"] = cb_str
             elif getattr(b, "switch_inline_query", None) is not None:
                 item["switch_inline_query"] = b.switch_inline_query
             elif getattr(b, "switch_inline_query_current_chat", None) is not None:
@@ -208,8 +214,10 @@ def _get_http_client() -> httpx.AsyncClient:
     return http
 
 
-async def _bot_api_request(bot_token: str, method: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+async def _bot_api_request(bot_token: str, method: str, payload: Dict[str, Any]) -> Any:
     """Send a JSON request to Telegram's official Bot API (supports native `style` on all buttons)."""
+    if not bot_token:
+        return None
     url = f"https://api.telegram.org/bot{bot_token}/{method}"
     http = _get_http_client()
     resp = await http.post(url, json=payload)
@@ -233,6 +241,111 @@ async def _bot_api_request(bot_token: str, method: str, payload: Dict[str, Any])
             raise FloodWait(retry_after)
 
     LOGGER.warning(f"Bot API {method} failed ({err_code}): {desc}")
+    return None
+
+
+async def bot_api_answer_callback_query(
+    bot_token: str,
+    callback_query_id: str,
+    text: Optional[str] = None,
+    show_alert: bool = False,
+) -> bool:
+    """Answer a callback query directly via Telegram's official Bot API."""
+    if not bot_token or not callback_query_id:
+        return False
+    payload: Dict[str, Any] = {"callback_query_id": str(callback_query_id)}
+    if text:
+        payload["text"] = str(text)[:200]
+    if show_alert:
+        payload["show_alert"] = True
+    try:
+        res = await _bot_api_request(bot_token, "answerCallbackQuery", payload)
+        return bool(res)
+    except Exception:
+        return False
+
+
+async def bot_api_delete_message(bot_token: str, chat_id: Any, message_id: int) -> bool:
+    """Delete a message directly via Telegram's official Bot API."""
+    if not bot_token or not chat_id or not message_id:
+        return False
+    try:
+        res = await _bot_api_request(
+            bot_token,
+            "deleteMessage",
+            {"chat_id": chat_id, "message_id": int(message_id)},
+        )
+        return bool(res)
+    except Exception:
+        return False
+
+
+async def bot_api_edit_message_text(
+    client: Any,
+    bot_token: str,
+    chat_id: Any,
+    message_id: int,
+    text: str,
+    reply_markup: Any = None,
+    parse_mode: Optional[str] = "HTML",
+    disable_web_page_preview: bool = True,
+) -> Optional[Message]:
+    """Edit a message via Telegram's official Bot API and wrap into a bound cbgram Message."""
+    if not bot_token or not chat_id or not message_id:
+        return None
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "text": str(text),
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    if disable_web_page_preview:
+        payload["link_preview_options"] = {"is_disabled": True}
+    serialized = _serialize_inline_markup(reply_markup)
+    if serialized is not None:
+        payload["reply_markup"] = serialized
+    res = await _bot_api_request(bot_token, "editMessageText", payload)
+    if isinstance(res, dict):
+        return _build_pyro_message(client, res, chat_id, reply_markup=reply_markup)
+    return None
+
+
+async def bot_api_send_message(
+    client: Any,
+    bot_token: str,
+    chat_id: Any,
+    text: str,
+    reply_markup: Any = None,
+    parse_mode: Optional[str] = "HTML",
+    disable_web_page_preview: bool = True,
+    reply_to_message_id: Optional[int] = None,
+    message_thread_id: Optional[int] = None,
+) -> Optional[Message]:
+    """Send a message via Telegram's official Bot API and wrap into a bound cbgram Message."""
+    if not bot_token or not chat_id:
+        return None
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": str(text),
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    if disable_web_page_preview:
+        payload["link_preview_options"] = {"is_disabled": True}
+    if reply_to_message_id:
+        payload["reply_parameters"] = {
+            "message_id": int(reply_to_message_id),
+            "allow_sending_without_reply": True,
+        }
+    if message_thread_id:
+        payload["message_thread_id"] = int(message_thread_id)
+    serialized = _serialize_inline_markup(reply_markup)
+    if serialized is not None:
+        payload["reply_markup"] = serialized
+    res = await _bot_api_request(bot_token, "sendMessage", payload)
+    if isinstance(res, dict):
+        return _build_pyro_message(client, res, chat_id, reply_markup=reply_markup)
     return None
 
 
@@ -305,16 +418,19 @@ def _build_pyro_message(
         )
         from_user._client = client
 
-    msg = _safe_construct(
-        Message,
-        id=int(res.get("message_id", 0)),
-        from_user=from_user,
-        chat=chat_obj,
-        text=res.get("text"),
-        caption=res.get("caption"),
-        reply_markup=reply_markup,
-        client=client,
-    )
+    msg_kwargs: Dict[str, Any] = {
+        "id": int(res.get("message_id", 0)),
+        "from_user": from_user,
+        "chat": chat_obj,
+        "text": res.get("text"),
+        "caption": res.get("caption"),
+        "reply_markup": reply_markup,
+        "client": client,
+    }
+    if res.get("message_thread_id") is not None:
+        msg_kwargs["message_thread_id"] = int(res["message_thread_id"])
+
+    msg = _safe_construct(Message, **msg_kwargs)
     msg._client = client
     return msg
 
@@ -342,12 +458,13 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
     """
     Hook cbgram/pyrogram Client methods (properly bound via types.MethodType) so every
     InlineKeyboardMarkup renders with 100% native Telegram colored buttons
-    (`style`: primary/success/danger) via Bot API, while preserving full 2GB cbgram+cbcrypto
-    MTProto media upload speeds.
+    (`style`: primary/success/danger) via Telegram's Official Bot API, with seamless
+    cbgram MTProto fallback and full 2GB/4GB cbgram+cbcrypto media upload speeds.
     """
     if not bot_token or getattr(client, "_colored_buttons_installed", False):
         return
     setattr(client, "_colored_buttons_installed", True)
+    setattr(client, "_bot_api_token", bot_token)
 
     orig_send_message = client.send_message
     orig_edit_message_text = client.edit_message_text
@@ -355,6 +472,7 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
     orig_send_photo = client.send_photo
     orig_send_video = client.send_video
     orig_send_document = client.send_document
+    orig_answer_cb = getattr(client, "answer_callback_query", None)
 
     async def _apply_markup_post_send(sent_msg, rm):
         if sent_msg is None:
@@ -371,6 +489,8 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
                     "editMessageReplyMarkup",
                     {"chat_id": cid, "message_id": int(mid), "reply_markup": serialized},
                 )
+        except MessageNotModified:
+            pass
         except Exception as e:
             LOGGER.warning(f"Post-send colored markup skipped: {e}")
         return sent_msg
@@ -437,10 +557,35 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
                 raise
             except Exception as e:
                 LOGGER.warning(f"Bot API editMessageText fallback to cbgram: {e}")
-        edited = await orig_edit_message_text(chat_id, message_id, text, *args, **kwargs)
-        if serialized is not None:
-            return await _apply_markup_post_send(edited, rm)
-        return edited
+        try:
+            edited = await orig_edit_message_text(chat_id, message_id, text, *args, **kwargs)
+            if serialized is not None:
+                return await _apply_markup_post_send(edited, rm)
+            return edited
+        except (FloodWait, MessageNotModified):
+            raise
+        except Exception as cb_err:
+            # Official Telegram Bot API fallback when cbgram edit fails (e.g. peer cache miss)
+            if not args and isinstance(chat_id, (int, str)):
+                try:
+                    pm = _resolve_parse_mode(self, kwargs.get("parse_mode"))
+                    res_msg = await bot_api_edit_message_text(
+                        self,
+                        bot_token,
+                        chat_id,
+                        int(message_id),
+                        str(text),
+                        reply_markup=rm,
+                        parse_mode=pm,
+                        disable_web_page_preview=_is_preview_disabled(kwargs),
+                    )
+                    if res_msg is not None:
+                        return res_msg
+                except (FloodWait, MessageNotModified):
+                    raise
+                except Exception:
+                    pass
+            raise cb_err
 
     @functools.wraps(orig_edit_reply_markup)
     async def _edit_reply_markup(self, chat_id, message_id, reply_markup=None, *args, **kwargs):
@@ -511,10 +656,29 @@ def install_bot_api_colored_buttons(client: Any, bot_token: str) -> None:
         sent = await orig_send_document(chat_id, document, *args, **kwargs)
         return await _apply_markup_post_send(sent, rm)
 
+    if orig_answer_cb is not None:
+        @functools.wraps(orig_answer_cb)
+        async def _answer_cb(self, callback_query_id, text=None, show_alert=False, *args, **kwargs):
+            try:
+                return await orig_answer_cb(callback_query_id, text=text, show_alert=show_alert, *args, **kwargs)
+            except Exception as cb_err:
+                if not args and not kwargs:
+                    ok = await bot_api_answer_callback_query(
+                        bot_token,
+                        str(callback_query_id),
+                        text=text,
+                        show_alert=bool(show_alert),
+                    )
+                    if ok:
+                        return True
+                raise cb_err
+
+        client.answer_callback_query = types.MethodType(_answer_cb, client)
+
     client.send_message = types.MethodType(_send_message, client)
     client.edit_message_text = types.MethodType(_edit_message_text, client)
     client.edit_message_reply_markup = types.MethodType(_edit_reply_markup, client)
     client.send_photo = types.MethodType(_send_photo, client)
     client.send_video = types.MethodType(_send_video, client)
     client.send_document = types.MethodType(_send_document, client)
-    LOGGER.info("Installed native Telegram Bot API colored button styling on cbgram client.")
+    LOGGER.info("Installed native Telegram Bot API colored button styling & fallbacks on cbgram client.")

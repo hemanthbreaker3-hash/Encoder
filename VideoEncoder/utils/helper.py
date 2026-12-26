@@ -338,6 +338,7 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="copy", qua
                 p_opts["trim"] = t_rng
                 p_opts["clip_tag"] = c_tag
                 p_opts["out_dir_override"] = slot_dir
+                p_opts["silent_progress"] = True
                 nf = await encode(
                     filepath,
                     message,
@@ -526,7 +527,11 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="copy", qua
     # For trim tasks: show numbered trimmed list & ask for custom names (with optional extension) before sequential upload
     if is_trim_task and produced_trim_clips:
         try:
-            confirmed_clips = await prompt_trim_rename_before_upload(msg, message, produced_trim_clips)
+            panel_ref = {"msg": msg}
+            confirmed_clips = await prompt_trim_rename_before_upload(
+                msg, message, produced_trim_clips, panel_ref=panel_ref
+            )
+            msg = panel_ref.get("msg") or msg
             if confirmed_clips is None:
                 try:
                     await msg.edit(f"✖️ {bsc(f'{BOT_NAME} • TRIM UPLOAD CANCELLED.')}")
