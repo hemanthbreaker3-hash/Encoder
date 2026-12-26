@@ -263,7 +263,7 @@ async def encode(
     # Default container extension from user /settings
     default_ext = ".mp4" if ex == "MP4" else (".avi" if ex == "AVI" else ".mkv")
 
-    # Apply -n custom output name (with optional explicit extension)
+    # Apply -n custom output name STRICTLY VERBATIM (never append [720p], [720p_CM], [Compressed], [Clip], etc.)
     clean_custom = sanitize_filename(custom_name) if custom_name else ""
     if clean_custom:
         c_stem, c_ext = os.path.splitext(clean_custom)
@@ -271,14 +271,9 @@ async def encode(
             out_ext = c_ext.lower()
             out_stem = c_stem or name
         else:
-            out_ext = default_ext
+            in_ext_fallback = f".{ext_ov.lower()}" if ext_ov else (os.path.splitext(filepath)[1].lower() or default_ext)
+            out_ext = in_ext_fallback if is_copy else default_ext
             out_stem = clean_custom
-        if clip_tag:
-            out_stem = f"{out_stem} [{clip_tag}]"
-        if multi_quality and res_override and res_override != "OG":
-            out_stem = f"{out_stem} [{res_override}p]"
-        elif multi_quality and is_compress:
-            out_stem = f"{out_stem} [Compressed]"
         output_filepath = os.path.join(encode_dir, out_stem + out_ext)
     else:
         suffix = ""
@@ -295,8 +290,14 @@ async def encode(
     subtitles_path = os.path.join(encode_dir, f"{msg.id}.ass")
 
     if os.path.abspath(output_filepath) == os.path.abspath(filepath):
-        base, ext = os.path.splitext(output_filepath)
-        output_filepath = f"{base}_encoded{ext}"
+        if clean_custom:
+            # Preserve exact custom basename by placing output inside a dedicated subfolder
+            sub_out_dir = os.path.join(encode_dir, f"out_{msg.id}")
+            os.makedirs(sub_out_dir, exist_ok=True)
+            output_filepath = os.path.join(sub_out_dir, os.path.basename(output_filepath))
+        else:
+            base, ext = os.path.splitext(output_filepath)
+            output_filepath = f"{base}_encoded{ext}"
 
     if os.path.isfile(output_filepath):
         LOGGER.warning(f'"{output_filepath}": file already exists, overwriting.')

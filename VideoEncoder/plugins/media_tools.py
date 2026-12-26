@@ -772,7 +772,7 @@ async def trim_command(client: Client, message: Message):
             if custom_name:
                 c_stem, c_ext = os.path.splitext(_sanitize_filename(custom_name, f"{base}_trim{ext}"))
                 c_ext = c_ext or ext
-                out_name = f"{c_stem} [Clip {idx}]{c_ext}" if total_clips > 1 else f"{c_stem}{c_ext}"
+                out_name = f"{c_stem}{c_ext}"
             else:
                 out_name = f"{base}_[Clip_{idx}]{ext}" if total_clips > 1 else f"{base}_trim{ext}"
             out_path = os.path.join(out_dir, out_name)
