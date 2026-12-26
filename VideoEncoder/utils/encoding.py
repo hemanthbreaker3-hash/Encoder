@@ -251,6 +251,10 @@ async def encode(
     no_sub_flag = bool(opts.get("no_sub"))
     mute_flag = bool(opts.get("mute"))
     clip_tag = (opts.get("clip_tag") or "").strip()
+    out_dir_override = opts.get("out_dir_override")
+    target_encode_dir = out_dir_override if out_dir_override else encode_dir
+    if out_dir_override:
+        os.makedirs(target_encode_dir, exist_ok=True)
     default_audio_lang = await db.get_default_audio_lang(user_id)
     probed_audio_langs = (await probe_audio_langs_async(filepath)) if (default_audio_lang and not mute_flag) else []
 
@@ -295,7 +299,7 @@ async def encode(
             in_ext_fallback = f".{ext_ov.lower()}" if ext_ov else (os.path.splitext(filepath)[1].lower() or default_ext)
             out_ext = in_ext_fallback if is_copy else default_ext
             out_stem = clean_custom
-        output_filepath = os.path.join(encode_dir, out_stem + out_ext)
+        output_filepath = os.path.join(target_encode_dir, out_stem + out_ext)
     else:
         suffix = ""
         if clip_tag:
@@ -305,7 +309,7 @@ async def encode(
         elif is_compress:
             suffix += "_[Compressed]"
         out_ext = default_ext
-        output_filepath = os.path.join(encode_dir, name + suffix + out_ext)
+        output_filepath = os.path.join(target_encode_dir, name + suffix + out_ext)
 
     eff_container = out_ext.lstrip(".").upper()
     subtitles_path = os.path.join(encode_dir, f"{msg.id}.ass")
@@ -330,9 +334,9 @@ async def encode(
         in_ext = f".{ext_ov.lower()}" if ext_ov else (os.path.splitext(filepath)[1].lower() or ".mkv")
         if not clean_custom:
             _c_suf = f"_[{clip_tag.replace(' ', '_')}]" if clip_tag else ""
-            output_filepath = os.path.join(encode_dir, name + _c_suf + in_ext)
+            output_filepath = os.path.join(target_encode_dir, name + _c_suf + in_ext)
             if os.path.abspath(output_filepath) == os.path.abspath(filepath):
-                output_filepath = os.path.join(encode_dir, f"{name}_remux{in_ext}")
+                output_filepath = os.path.join(target_encode_dir, f"{name}_remux{in_ext}")
         copy_args = ["-map", "0:v", "-map_chapters", "0", "-map_metadata", "0"]
         if mute_flag:
             copy_args.append("-an")

@@ -790,58 +790,81 @@ async def trim_command(client: Client, message: Message):
         last_name = os.path.basename(in_path)
         produced_clips = []
 
-        # Step 1: Trim ALL clips in exact sequence first
-        for idx, (start_s, end_s) in enumerate(trim_ranges, start=1):
-            end_lbl = _fmt_ts(end_s) if end_s is not None else "END"
-            if custom_name:
-                c_stem, c_ext = os.path.splitext(_sanitize_filename(custom_name, f"{base}_trim{ext}"))
-                c_ext = c_ext or ext
-                out_name = f"{c_stem}{c_ext}"
-            else:
-                out_name = f"{base}_[Clip_{idx}]{ext}" if total_clips > 1 else f"{base}_trim{ext}"
-            clip_sub = os.path.join(out_dir, f"c{idx:03d}")
-            os.makedirs(clip_sub, exist_ok=True)
-            out_path = os.path.join(clip_sub, out_name)
+        # Step 1: Trim up to 3 clips SIMULTANEOUSLY in parallel while preserving exact 1..N order
+        trim_sem = asyncio.Semaphore(3)
+        trim_slots = [None] * total_clips
+        cut_done = 0
+        cut_err_first = None
 
-            try:
-                await status.edit_text(
-                    f"✂️ {bsc(f'TRIMMING CLIP {idx}/{total_clips} ({_fmt_ts(start_s)} → {end_lbl})...')}"
-                )
-            except Exception:
-                pass
+        async def _cut_one_clip(idx: int, start_s: float, end_s):
+            nonlocal cut_done, fail_count, cut_err_first
+            async with trim_sem:
+                end_lbl = _fmt_ts(end_s) if end_s is not None else "END"
+                if custom_name:
+                    c_stem, c_ext = os.path.splitext(_sanitize_filename(custom_name, f"{base}_trim{ext}"))
+                    c_ext = c_ext or ext
+                    out_name = f"{c_stem}{c_ext}"
+                else:
+                    out_name = f"{base}_[Clip_{idx}]{ext}" if total_clips > 1 else f"{base}_trim{ext}"
+                clip_sub = os.path.join(out_dir, f"c{idx:03d}")
+                os.makedirs(clip_sub, exist_ok=True)
+                out_path = os.path.join(clip_sub, out_name)
 
-            cmd = [
-                "ffmpeg", "-hide_banner", "-y",
-                "-ss", f"{start_s:.3f}",
-                "-i", in_path,
-            ]
-            if end_s is not None and end_s > start_s:
-                cmd.extend(["-t", f"{max(0.05, end_s - start_s):.3f}"])
-            cmd.extend([
-                "-map", v_map, "-map", "0:a?", "-map", "0:s?",
-                "-c", "copy",
-                "-max_interleave_delta", "0",
-                "-avoid_negative_ts", "make_zero",
-                "-ignore_unknown",
-                *trim_alang_args,
-                out_path,
-            ])
-            rc, _, err = await _run_cmd(cmd, timeout=900)
-            if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-                if total_clips == 1:
-                    raise RuntimeError(err[-400:] if err else "FFmpeg trim failed.")
-                fail_count += 1
-                LOGGER.warning(f"Trim clip {idx}/{total_clips} failed: {err[-200:] if err else rc}")
-                continue
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-y",
+                    "-ss", f"{start_s:.3f}",
+                    "-i", in_path,
+                ]
+                if end_s is not None and end_s > start_s:
+                    cmd.extend(["-t", f"{max(0.05, end_s - start_s):.3f}"])
+                cmd.extend([
+                    "-map", v_map, "-map", "0:a?", "-map", "0:s?",
+                    "-c", "copy",
+                    "-max_interleave_delta", "0",
+                    "-avoid_negative_ts", "make_zero",
+                    "-ignore_unknown",
+                    *trim_alang_args,
+                    out_path,
+                ])
+                rc, _, err = await _run_cmd(cmd, timeout=900)
+                if rc != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+                    fail_count += 1
+                    if not cut_err_first:
+                        cut_err_first = err[-400:] if err else "FFmpeg trim failed."
+                    LOGGER.warning(f"Trim clip {idx}/{total_clips} failed: {err[-200:] if err else rc}")
+                    return
+                trim_slots[idx - 1] = {
+                    "idx": idx,
+                    "path": out_path,
+                    "name": out_name,
+                    "default_name": out_name,
+                    "range_lbl": f"{_fmt_ts(start_s)} → {end_lbl}",
+                    "size": os.path.getsize(out_path),
+                }
+                cut_done += 1
+                try:
+                    par_n = min(3, total_clips)
+                    await status.edit_text(
+                        f"✂️ {bsc(f'TRIMMING {par_n} CLIPS IN PARALLEL ({cut_done}/{total_clips} READY)...')}"
+                    )
+                except Exception:
+                    pass
 
-            produced_clips.append({
-                "idx": idx,
-                "path": out_path,
-                "name": out_name,
-                "default_name": out_name,
-                "range_lbl": f"{_fmt_ts(start_s)} → {end_lbl}",
-                "size": os.path.getsize(out_path),
-            })
+        try:
+            par_n = min(3, total_clips)
+            await status.edit_text(
+                f"✂️ {bsc(f'TRIMMING {par_n} CLIPS SIMULTANEOUSLY (0/{total_clips})...')}"
+            )
+        except Exception:
+            pass
+
+        await asyncio.gather(*[
+            asyncio.create_task(_cut_one_clip(idx, s_s, e_s))
+            for idx, (s_s, e_s) in enumerate(trim_ranges, start=1)
+        ])
+        produced_clips = [c for c in trim_slots if c is not None]
+        if total_clips == 1 and not produced_clips:
+            raise RuntimeError(cut_err_first or "FFmpeg trim failed.")
 
         # Free downloaded source once all clips are cut
         _cleanup_dir(workdir)
@@ -1446,7 +1469,7 @@ async def media_tools_callbacks(client: Client, cb: CallbackQuery):
     if action == "noop":
         await cb.answer()
         return
-    if action in ("trimup", "trimrst", "trimcancel", "trimpage", "trimedit"):
+    if action in ("trimup", "trimrst", "trimcancel", "trimpage", "trimedit", "trimsel", "trimselall", "trimselclr"):
         await handle_trim_rename_callback(cb, action, token)
         return
     if action in ("mergego", "mergeclr", "mergecancel", "mergename", "mergelang", "mergepage"):

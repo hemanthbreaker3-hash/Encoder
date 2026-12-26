@@ -318,6 +318,75 @@ async def handle_encode(filepath, message, msg, audio_map=None, mode="copy", qua
     mode_tag = "WATERMARK REMOVAL" if opts.get("wr_only_source") else ("LOSSLESS COPY" if mode == "copy" else ("COMPRESS" if mode == "compress" else "ENCODE"))
     trim_staging_dir = os.path.join(encode_dir, f"trim_stage_{user_id}_{int(time.time())}") if is_trim_task else None
 
+    # Fast 3x parallel lossless trimming when multiple -trim ranges are queued in copy mode
+    if is_trim_task and mode == "copy" and len(trim_slots) > 1:
+        trim_sem = asyncio.Semaphore(3)
+        staged_slots = [None] * len(trim_slots)
+        done_cuts = 0
+
+        async def _cut_inline_clip(c_idx: int, t_rng):
+            nonlocal done_cuts
+            async with trim_sem:
+                t1, t2 = t_rng
+                t_str = f"{_fmt_trim_ts(t1)}-{_fmt_trim_ts(t2) if t2 is not None else 'End'}"
+                r_lbl = f"{_fmt_trim_ts(t1)} → {_fmt_trim_ts(t2) if t2 is not None else 'END'}"
+                c_tag = f"Clip {c_idx}"
+                q_lbl = f"Clip {c_idx} ({t_str}) • {format_quality_label(None, mode=mode, codec=codec_override)}"
+                slot_dir = os.path.join(trim_staging_dir, f"c{c_idx:03d}")
+                os.makedirs(slot_dir, exist_ok=True)
+                p_opts = dict(opts)
+                p_opts["trim"] = t_rng
+                p_opts["clip_tag"] = c_tag
+                p_opts["out_dir_override"] = slot_dir
+                nf = await encode(
+                    filepath,
+                    message,
+                    msg,
+                    audio_map=audio_map,
+                    mode=mode,
+                    res_override=None,
+                    pass_info=f"{c_idx}/{len(trim_slots)}",
+                    custom_name=custom_name,
+                    multi_quality=False,
+                    codec_override=codec_override,
+                    task_opts=p_opts,
+                )
+                if not nf:
+                    uploaded_results.append((q_lbl, None, get_last_encode_error() or "Failed/Cancelled"))
+                    return
+                s_name = os.path.basename(nf)
+                staged_slots[c_idx - 1] = {
+                    "idx": c_idx,
+                    "path": nf,
+                    "name": s_name,
+                    "default_name": s_name,
+                    "range_lbl": r_lbl,
+                    "size": os.path.getsize(nf) if os.path.isfile(nf) else 0,
+                    "q_label": q_lbl,
+                    "pass_info": f"{c_idx}/{len(trim_slots)}",
+                    "upload_as": p_opts.get("upload_as"),
+                }
+                done_cuts += 1
+                try:
+                    await msg.edit(
+                        f"✂️ {bsc(f'{BOT_NAME} • TRIMMING {min(3, len(trim_slots))} CLIPS IN PARALLEL ({done_cuts}/{len(trim_slots)} READY)...')}"
+                    )
+                except Exception:
+                    pass
+
+        try:
+            await msg.edit(
+                f"✂️ {bsc(f'{BOT_NAME} • TRIMMING {min(3, len(trim_slots))} CLIPS SIMULTANEOUSLY (0/{len(trim_slots)})...')}"
+            )
+        except Exception:
+            pass
+        await asyncio.gather(*[
+            asyncio.create_task(_cut_inline_clip(ci, tr))
+            for ci, tr in enumerate(trim_slots, start=1)
+        ])
+        produced_trim_clips.extend([c for c in staged_slots if c is not None])
+        trim_slots = []
+
     pass_idx = 0
     for clip_idx, trim_rng in enumerate(trim_slots, start=1):
         clip_tag = f"Clip {clip_idx}" if multi_trim else ""
